@@ -104,6 +104,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	// the exit proxy has its own endpoint; never let a stale copy overwrite it
 	if cur, err := s.st.GetSettings(); err == nil {
 		in.ExitProxy = cur.ExitProxy
+		in.Browser = cur.Browser // Settings > Browser saves through /api/browser/prefs
 	}
 	if err := s.st.SaveSettings(in); err != nil {
 		httpError(w, 500, err.Error())
@@ -725,6 +726,7 @@ func (s *Server) updateChat(w http.ResponseWriter, r *http.Request) {
 func (s *Server) deleteChat(w http.ResponseWriter, r *http.Request) {
 	id := pathID(r)
 	s.ag.Stop(id)
+	s.ag.Browsers.Forget(id)
 	if err := s.st.DeleteChat(id); err != nil {
 		httpError(w, 500, err.Error())
 		return

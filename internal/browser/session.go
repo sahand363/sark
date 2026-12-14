@@ -1,0 +1,1022 @@
+package browser
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/sahand363/sark/internal/devices"
+	"github.com/sahand363/sark/internal/store"
+)
+
+const (
+	idleClose      = 10 * time.Minute // a chat's server Chromium closes after this long unused
+	permissionWait = 2 * time.Minute
+	actionSnapMax  = 20000 // snapshot chars attached to an action result
+	fullSnapMax    = 40000
+)
+
+// Target says which browser a chat uses.
+type Target struct {
+	Device int64 // 0 = the server's Chromium
+	Ask    bool  // no choice yet: the agent must ask the user
+}
+
+// ParseTarget reads "server", "device:<id>" or "ask".
+func ParseTarget(s string) (Target, error) {
+	switch s = strings.TrimSpace(s); {
+	case s == "" || s == "server":
+		return Target{}, nil
+	case s == "ask":
+		return Target{Ask: true}, nil
+	case strings.HasPrefix(s, "device:"):
+		id, err := strconv.ParseInt(strings.TrimPrefix(s, "device:"), 10, 64)
+		if err != nil || id <= 0 {
+			return Target{}, fmt.Errorf("bad browser %q", s)
+		}
+		return Target{Device: id}, nil
+	}
+	return Target{}, fmt.Errorf("bad browser %q (use server or device:<id>)", s)
+}
+
+func (t Target) String() string {
+	switch {
+	case t.Ask:
+		return "ask"
+	case t.Device > 0:
+		return "device:" + strconv.FormatInt(t.Device, 10)
+	}
+	return "server"
+}
+
+// Env is what one tool call knows about its chat.
+type Env struct {
+	ChatID    int64
+	ChatTitle string
+	Notify    func(string) // shows a short note in the chat (may be nil)
+}
+
+// Manager owns the per-chat browser sessions.
+type Manager struct {
+	St  *store.Store
+	Hub *devices.Hub
+
+	mu      sync.Mutex
+	sess    map[int64]*Session
+	allowed map[[2]int64]bool // (device, chat) the user allowed on the PC
+	stop    chan struct{}
+}
+
+// NewManager starts the idle reaper.
+func NewManager(st *store.Store, hub *devices.Hub) *Manager {
+	m := &Manager{St: st, Hub: hub, sess: map[int64]*Session{}, allowed: map[[2]int64]bool{}, stop: make(chan struct{})}
+	go m.reaper()
+	return m
+}
+
+func (m *Manager) reaper() {
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-m.stop:
+			return
+		case <-t.C:
+		}
+		m.mu.Lock()
+		ss := make([]*Session, 0, len(m.sess))
+		for _, s := range m.sess {
+			ss = append(ss, s)
+		}
+		m.mu.Unlock()
+		for _, s := range ss {
+			if s.mu.TryLock() {
+				if l, ok := s.drv.(*local); ok && time.Since(s.lastUse) > idleClose {
+					l.Close()
+					s.resetDriver()
+				}
+				s.mu.Unlock()
+			}
+		}
+	}
+}
+
+// CloseAll closes every server browser (at shutdown).
+func (m *Manager) CloseAll() {
+	select {
+	case <-m.stop:
+	default:
+		close(m.stop)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, s := range m.sess {
+		s.mu.Lock()
+		if s.drv != nil {
+			s.drv.Close()
+		}
+		s.resetDriver()
+		s.mu.Unlock()
+	}
+}
+
+func chatKey(chatID int64) string { return "chat_browser:" + strconv.FormatInt(chatID, 10) }
+
+// Current is the browser a chat uses: its own choice, else the default.
+func (m *Manager) Current(chatID int64) (Target, bool, error) {
+	if v, _ := m.St.GetKV(chatKey(chatID)); v != "" {
+		t, err := ParseTarget(v)
+		return t, true, err
+	}
+	set, err := m.St.GetSettings()
+	if err != nil {
+		return Target{}, false, err
+	}
+	t, err := ParseTarget(set.Browser.Default)
+	return t, false, err
+}
+
+// SetCurrent switches a chat's browser ("" goes back to the default).
+func (m *Manager) SetCurrent(chatID int64, t *Target) error {
+	if t == nil {
+		return m.St.SetKV(chatKey(chatID), "")
+	}
+	if t.Device > 0 {
+		if _, err := m.St.GetDevice(t.Device); err != nil {
+			return fmt.Errorf("no paired device #%d", t.Device)
+		}
+	}
+	return m.St.SetKV(chatKey(chatID), t.String())
+}
+
+// Describe names a target for people ("server", "Sahand's PC (online)").
+func (m *Manager) Describe(t Target) (label string, online bool) {
+	if t.Ask {
+		return "not chosen (ask)", false
+	}
+	if t.Device == 0 {
+		return "server", true
+	}
+	d, err := m.St.GetDevice(t.Device)
+	if err != nil {
+		return fmt.Sprintf("device #%d (removed)", t.Device), false
+	}
+	return d.Name, m.Hub.Online(d.ID)
+}
+
+// Session returns (creating) a chat's session.
+func (m *Manager) Session(chatID int64) *Session {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.sess[chatID]
+	if s == nil {
+		s = &Session{m: m, chat: chatID, refs: map[string]refInfo{}, nodeRef: map[string]string{}, prepared: map[string]bool{}}
+		m.sess[chatID] = s
+	}
+	return s
+}
+
+// Forget closes and drops a chat's session (chat deleted).
+func (m *Manager) Forget(chatID int64) {
+	m.mu.Lock()
+	s := m.sess[chatID]
+	delete(m.sess, chatID)
+	m.mu.Unlock()
+	if s != nil {
+		s.mu.Lock()
+		if s.drv != nil {
+			s.drv.Close()
+		}
+		s.resetDriver()
+		s.mu.Unlock()
+	}
+	_ = m.St.SetKV(chatKey(chatID), "")
+}
+
+// OnDeviceEvent reacts to what the extension reports.
+func (m *Manager) OnDeviceEvent(dev int64, event string, data json.RawMessage) {
+	switch event {
+	case "control.stopped": // Stop in the popup, or the user closed Chrome's debugging bar
+		m.mu.Lock()
+		for k := range m.allowed {
+			if k[0] == dev {
+				delete(m.allowed, k)
+			}
+		}
+		m.mu.Unlock()
+		log.Printf("browser: the user stopped sark on device #%d", dev)
+	case "tab.closed", "tab.blocked", "tab.released":
+		var p struct {
+			Tab string `json:"tab"`
+		}
+		if json.Unmarshal(data, &p) != nil {
+			var q struct {
+				Tab int64 `json:"tab"`
+			}
+			_ = json.Unmarshal(data, &q)
+			p.Tab = strconv.FormatInt(q.Tab, 10)
+		}
+		m.mu.Lock()
+		ss := make([]*Session, 0, len(m.sess))
+		for _, s := range m.sess {
+			ss = append(ss, s)
+		}
+		m.mu.Unlock()
+		for _, s := range ss {
+			s.tabGone(dev, p.Tab)
+		}
+	}
+}
+
+// ForgetDevice drops permissions and sessions bound to a revoked device.
+func (m *Manager) ForgetDevice(dev int64) {
+	m.mu.Lock()
+	for k := range m.allowed {
+		if k[0] == dev {
+			delete(m.allowed, k)
+		}
+	}
+	m.mu.Unlock()
+}
+
+// IsPasswordRef reports whether ref (from the chat's last snapshot) is a
+// password field, for the approval check before browser_type.
+func (m *Manager) IsPasswordRef(chatID int64, ref string) bool {
+	m.mu.Lock()
+	s := m.sess[chatID]
+	m.mu.Unlock()
+	if s == nil {
+		return false
+	}
+	s.refMu.Lock()
+	defer s.refMu.Unlock()
+	return s.refs[strings.TrimSpace(ref)].Password
+}
+
+// Session is one chat's browser state.
+type Session struct {
+	m    *Manager
+	chat int64
+	mu   sync.Mutex // one browser action at a time
+
+	target   Target
+	drv      Driver
+	tab      string
+	prepared map[string]bool
+	lastUse  time.Time
+
+	refMu   sync.Mutex
+	refs    map[string]refInfo
+	nodeRef map[string]string // tab/backend -> ref
+	nextRef int
+}
+
+func (s *Session) resetDriver() {
+	s.drv, s.tab = nil, ""
+	s.prepared = map[string]bool{}
+	s.refMu.Lock()
+	s.refs, s.nodeRef = map[string]refInfo{}, map[string]string{}
+	s.refMu.Unlock()
+}
+
+func (s *Session) tabGone(dev int64, tab string) {
+	if !s.mu.TryLock() { // busy: the running action will see the error itself
+		return
+	}
+	defer s.mu.Unlock()
+	if s.target.Device == dev && s.tab == tab {
+		s.tab = ""
+	}
+}
+
+// Lock runs fn with the session locked and the browser ready.
+func (s *Session) do(ctx context.Context, env Env, fn func(d Driver) (string, error)) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastUse = time.Now()
+	d, err := s.ensure(ctx, env)
+	if err != nil {
+		return "", err
+	}
+	out, err := fn(d)
+	if err != nil && d.Remote() && devices.IsCode(err, devices.ErrCodeNotFound) && s.tab != "" {
+		s.clearTabRefs(s.tab)
+		s.tab = ""
+		return "", fmt.Errorf("%v (the tab sark was using is gone or was moved out of the sark tab group; the next browser action opens a new tab)", err)
+	}
+	if devices.IsCode(err, devices.ErrCodeStopped) {
+		return "", fmt.Errorf("the user pressed Stop in the sark extension on their PC: %v. Do not continue on the PC unless they ask again", err)
+	}
+	return out, err
+}
+
+func (s *Session) prefs() store.BrowserPrefs {
+	set, err := s.m.St.GetSettings()
+	if err != nil {
+		return store.DefaultBrowserPrefs()
+	}
+	return set.Browser
+}
+
+// ensure picks the chat's browser and makes sure it can be used.
+func (s *Session) ensure(ctx context.Context, env Env) (Driver, error) {
+	t, _, err := s.m.Current(s.chat)
+	if err != nil {
+		return nil, err
+	}
+	if t.Ask {
+		return nil, errors.New("no browser is chosen for this chat yet: ask the user whether to use the server's browser or their PC's Chrome, then call browser_use")
+	}
+	if t != s.target && s.drv != nil {
+		if l, ok := s.drv.(*local); ok {
+			l.Close()
+		}
+		s.resetDriver()
+	}
+	s.target = t
+	if t.Device == 0 {
+		if l, ok := s.drv.(*local); ok {
+			mode, merr := webtoolMode(ctx)
+			if merr != nil {
+				return nil, merr
+			}
+			if !l.Alive() || l.Mode != mode {
+				l.Close()
+				s.resetDriver()
+			}
+		}
+		if s.drv == nil {
+			l, err := launchLocal(ctx)
+			if err != nil {
+				return nil, err
+			}
+			s.drv = l
+		}
+		return s.drv, nil
+	}
+	dev, err := s.m.St.GetDevice(t.Device)
+	if err != nil {
+		return nil, fmt.Errorf("the chosen PC (device #%d) is no longer paired; pair it again in Settings > Browser or switch this chat to the server browser", t.Device)
+	}
+	r := &remote{hub: s.m.Hub, id: dev.ID, name: dev.Name}
+	st := s.m.Hub.Status(dev.ID)
+	if !st.Online {
+		return nil, fmt.Errorf("your PC (%q) is not connected right now: Chrome is closed, the PC is off, or the extension lost its connection. Nothing was done on the server browser instead. Ask the user to open Chrome on that PC, or to switch this chat to the server browser", dev.Name)
+	}
+	var state struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if json.Unmarshal(st.State, &state) == nil && state.Enabled != nil && !*state.Enabled {
+		return nil, fmt.Errorf("sark is switched off on %q (the \"Allow sark on this PC\" switch in the extension). Ask the user to turn it on, or to use the server browser", dev.Name)
+	}
+	key := [2]int64{dev.ID, s.chat}
+	s.m.mu.Lock()
+	ok := s.m.allowed[key]
+	s.m.mu.Unlock()
+	if dev.AskFirst && !ok {
+		if env.Notify != nil {
+			env.Notify(fmt.Sprintf("Waiting for you to allow sark on %s (a notification from the sark extension in Chrome)…", dev.Name))
+		}
+		pctx, cancel := context.WithTimeout(ctx, permissionWait+10*time.Second)
+		defer cancel()
+		var ans struct {
+			Allowed bool `json:"allowed"`
+		}
+		err := r.call(pctx, "control.request", map[string]any{"chat_id": s.chat, "chat_title": env.ChatTitle, "timeout_sec": int(permissionWait.Seconds())}, &ans)
+		if err != nil {
+			return nil, err
+		}
+		if !ans.Allowed {
+			return nil, fmt.Errorf("the user did not allow sark to use Chrome on %q for this chat. Do not retry unless they ask", dev.Name)
+		}
+		s.m.mu.Lock()
+		s.m.allowed[key] = true
+		s.m.mu.Unlock()
+	}
+	if s.drv == nil {
+		s.drv = r
+	}
+	return s.drv, nil
+}
+
+// curTab returns the tab to act on, opening one when there is none.
+func (s *Session) curTab(ctx context.Context, d Driver) (string, error) {
+	if s.tab != "" {
+		return s.tab, nil
+	}
+	if !d.Remote() { // reuse the blank page Chromium starts with
+		if tabs, err := d.Tabs(ctx); err == nil && len(tabs) > 0 {
+			s.tab = tabs[0].ID
+			return s.tab, nil
+		}
+	}
+	t, err := d.NewTab(ctx, "")
+	if err != nil {
+		return "", err
+	}
+	s.tab = t.ID
+	return s.tab, nil
+}
+
+func (s *Session) prepare(ctx context.Context, d Driver, tab string) {
+	if s.prepared[tab] {
+		return
+	}
+	for _, m := range []string{"Page.enable", "DOM.enable", "Accessibility.enable"} {
+		_ = d.CDP(ctx, tab, m, nil, nil)
+	}
+	s.prepared[tab] = true
+}
+
+type pageInfo struct {
+	URL   string `json:"url"`
+	Title string `json:"title"`
+	Ready string `json:"ready"`
+}
+
+func (s *Session) info(ctx context.Context, d Driver, tab string) pageInfo {
+	var pi pageInfo
+	_ = d.Call(ctx, tab, "pageInfo", "", nil, &pi)
+	return pi
+}
+
+// waitReady waits for the page to finish loading (best effort).
+func waitReady(ctx context.Context, d Driver, tab string, max time.Duration) {
+	end := time.Now().Add(max)
+	for time.Now().Before(end) {
+		var st string
+		cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		err := d.Call(cctx, tab, "readyState", "", nil, &st)
+		cancel()
+		if err == nil && st == "complete" {
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+func (s *Session) refFor(tab string) func(int64) string {
+	return func(b int64) string {
+		k := tab + "/" + strconv.FormatInt(b, 10)
+		if r, ok := s.nodeRef[k]; ok {
+			return r
+		}
+		s.nextRef++
+		r := "e" + strconv.Itoa(s.nextRef)
+		s.nodeRef[k] = r
+		return r
+	}
+}
+
+func (s *Session) clearTabRefs(tab string) {
+	s.refMu.Lock()
+	defer s.refMu.Unlock()
+	for r, i := range s.refs {
+		if i.Tab == tab {
+			delete(s.refs, r)
+		}
+	}
+	for k := range s.nodeRef {
+		if strings.HasPrefix(k, tab+"/") {
+			delete(s.nodeRef, k)
+		}
+	}
+}
+
+// snapshot renders the current tab.
+func (s *Session) snapshot(ctx context.Context, d Driver, max int) (string, error) {
+	tab, err := s.curTab(ctx, d)
+	if err != nil {
+		return "", err
+	}
+	s.prepare(ctx, d, tab)
+	pi := s.info(ctx, d, tab)
+	if d.Remote() {
+		if err := CheckURL(pi.URL, true, s.prefs().Deny); err != nil && pi.URL != "" {
+			return "", fmt.Errorf("the current tab is %s: %v", pi.URL, err)
+		}
+	}
+	var tree struct {
+		Nodes []axNode `json:"nodes"`
+	}
+	if err := d.CDP(ctx, tab, "Accessibility.getFullAXTree", nil, &tree); err != nil {
+		return "", err
+	}
+	pw := map[int64]bool{}
+	var doc struct {
+		Root struct {
+			NodeID int64 `json:"nodeId"`
+		} `json:"root"`
+	}
+	if d.CDP(ctx, tab, "DOM.getDocument", map[string]any{"depth": 0}, &doc) == nil {
+		var q struct {
+			NodeIDs []int64 `json:"nodeIds"`
+		}
+		if d.CDP(ctx, tab, "DOM.querySelectorAll", map[string]any{"nodeId": doc.Root.NodeID, "selector": "input[type=password]"}, &q) == nil {
+			for i, id := range q.NodeIDs {
+				if i >= 20 {
+					break
+				}
+				var dn struct {
+					Node struct {
+						Backend int64 `json:"backendNodeId"`
+					} `json:"node"`
+				}
+				if d.CDP(ctx, tab, "DOM.describeNode", map[string]any{"nodeId": id}, &dn) == nil {
+					pw[dn.Node.Backend] = true
+				}
+			}
+		}
+	}
+	s.refMu.Lock()
+	text, cut := renderAX(tree.Nodes, snapshotOpts{MaxChars: max, Passwords: pw, tab: tab, refFor: s.refFor(tab),
+		onRef: func(ref string, i refInfo) { s.refs[ref] = i }})
+	s.refMu.Unlock()
+	var b strings.Builder
+	fmt.Fprintf(&b, "Page URL: %s\nPage title: %s\n", pi.URL, pi.Title)
+	b.WriteString("Page snapshot (use the [ref=…] values with browser_click / browser_type / browser_select / browser_hover):\n")
+	b.WriteString(text)
+	if cut {
+		b.WriteString("\n… (snapshot cut here; the page is long. Act on what you see, or scroll with browser_press PageDown and snapshot again)")
+	}
+	return b.String(), nil
+}
+
+func (s *Session) header(d Driver) string {
+	return "Browser: " + d.Label() + "\n"
+}
+
+// lookup finds a ref from the last snapshot of the current tab.
+func (s *Session) lookup(ref string) (refInfo, error) {
+	ref = strings.TrimSpace(ref)
+	s.refMu.Lock()
+	i, ok := s.refs[ref]
+	s.refMu.Unlock()
+	if !ok {
+		return i, fmt.Errorf("unknown ref %q: take a browser_snapshot first and use a ref from it", ref)
+	}
+	if i.Tab != s.tab {
+		return i, fmt.Errorf("ref %s belongs to another tab; switch with browser_tabs select or take a new snapshot", ref)
+	}
+	return i, nil
+}
+
+func stale(err error, ref string) error {
+	if err == nil {
+		return nil
+	}
+	m := err.Error()
+	if strings.Contains(m, "No node") || strings.Contains(m, "Could not find node") || strings.Contains(m, "not found") && strings.Contains(m, "node") {
+		return fmt.Errorf("element %s is gone (the page changed); take a new browser_snapshot", ref)
+	}
+	return err
+}
+
+// point scrolls an element into view and returns its center.
+func point(ctx context.Context, d Driver, tab string, i refInfo, ref string) (float64, float64, error) {
+	_ = d.CDP(ctx, tab, "DOM.scrollIntoViewIfNeeded", map[string]any{"backendNodeId": i.Backend}, nil)
+	var q struct {
+		Quads [][]float64 `json:"quads"`
+	}
+	if err := d.CDP(ctx, tab, "DOM.getContentQuads", map[string]any{"backendNodeId": i.Backend}, &q); err != nil {
+		return 0, 0, stale(err, ref)
+	}
+	for _, qd := range q.Quads {
+		if len(qd) == 8 {
+			x := (qd[0] + qd[2] + qd[4] + qd[6]) / 4
+			y := (qd[1] + qd[3] + qd[5] + qd[7]) / 4
+			return x, y, nil
+		}
+	}
+	return 0, 0, fmt.Errorf("element %s is not visible on the page", ref)
+}
+
+func (s *Session) after(ctx context.Context, d Driver, did string) (string, error) {
+	time.Sleep(400 * time.Millisecond)
+	waitReady(ctx, d, s.tab, 10*time.Second)
+	snap, err := s.snapshot(ctx, d, actionSnapMax)
+	if err != nil {
+		return s.header(d) + did + "\n(could not read the page afterwards: " + err.Error() + ")", nil
+	}
+	return s.header(d) + did + "\n\n" + snap, nil
+}
+
+// ---------- tool actions ----------
+
+// Snapshot returns the accessibility snapshot of the current tab.
+func (s *Session) Snapshot(ctx context.Context, env Env) (string, error) {
+	return s.do(ctx, env, func(d Driver) (string, error) {
+		snap, err := s.snapshot(ctx, d, fullSnapMax)
+		if err != nil {
+			return "", err
+		}
+		return s.header(d) + snap, nil
+	})
+}
+
+// Navigate opens a URL in the current tab, or goes back / forward / reloads.
+func (s *Session) Navigate(ctx context.Context, env Env, target string) (string, error) {
+	return s.do(ctx, env, func(d Driver) (string, error) {
+		tab, err := s.curTab(ctx, d)
+		if err != nil {
+			return "", err
+		}
+		s.prepare(ctx, d, tab)
+		did := ""
+		switch target = strings.TrimSpace(target); target {
+		case "back", "forward":
+			var h struct {
+				Current int `json:"currentIndex"`
+				Entries []struct {
+					ID  int    `json:"id"`
+					URL string `json:"url"`
+				} `json:"entries"`
+			}
+			if err := d.CDP(ctx, tab, "Page.getNavigationHistory", nil, &h); err != nil {
+				return "", err
+			}
+			i := h.Current - 1
+			if target == "forward" {
+				i = h.Current + 1
+			}
+			if i < 0 || i >= len(h.Entries) {
+				return "", fmt.Errorf("there is no page to go %s to", target)
+			}
+			if d.Remote() {
+				if err := CheckURL(h.Entries[i].URL, true, s.prefs().Deny); err != nil {
+					return "", err
+				}
+			}
+			if err := d.CDP(ctx, tab, "Page.navigateToHistoryEntry", map[string]any{"entryId": h.Entries[i].ID}, nil); err != nil {
+				return "", err
+			}
+			did = "Went " + target + "."
+		case "reload":
+			if err := d.CDP(ctx, tab, "Page.reload", nil, nil); err != nil {
+				return "", err
+			}
+			did = "Reloaded."
+		default:
+			if !strings.Contains(target, "://") && target != "about:blank" {
+				target = "https://" + target
+			}
+			if err := CheckURL(target, d.Remote(), s.prefs().Deny); err != nil {
+				return "", err
+			}
+			var r struct {
+				ErrorText string `json:"errorText"`
+			}
+			if err := d.CDP(ctx, tab, "Page.navigate", map[string]any{"url": target}, &r); err != nil {
+				return "", err
+			}
+			if r.ErrorText != "" {
+				return "", fmt.Errorf("could not open %s: %s", target, r.ErrorText)
+			}
+			did = "Opened " + target + "."
+		}
+		s.clearTabRefs(tab)
+		time.Sleep(300 * time.Millisecond)
+		waitReady(ctx, d, tab, 20*time.Second)
+		return s.after(ctx, d, did)
+	})
+}
+
+// ClickOpts are browser_click options.
+type ClickOpts struct {
+	Double bool
+	Button string // left | right | middle
+}
+
+// Click clicks an element by ref.
+func (s *Session) Click(ctx context.Context, env Env, ref string, o ClickOpts) (string, error) {
+	return s.do(ctx, env, func(d Driver) (string, error) {
+		i, err := s.lookup(ref)
+		if err != nil {
+			return "", err
+		}
+		x, y, err := point(ctx, d, s.tab, i, ref)
+		if err != nil {
+			return "", err
+		}
+		btn := o.Button
+		if btn != "right" && btn != "middle" {
+			btn = "left"
+		}
+		count := 1
+		if o.Double {
+			count = 2
+		}
+		_ = d.CDP(ctx, s.tab, "Input.dispatchMouseEvent", map[string]any{"type": "mouseMoved", "x": x, "y": y}, nil)
+		for c := 1; c <= count; c++ {
+			for _, t := range []string{"mousePressed", "mouseReleased"} {
+				if err := d.CDP(ctx, s.tab, "Input.dispatchMouseEvent", map[string]any{"type": t, "x": x, "y": y, "button": btn, "clickCount": c}, nil); err != nil {
+					return "", err
+				}
+			}
+		}
+		what := "Clicked"
+		if o.Double {
+			what = "Double-clicked"
+		}
+		return s.after(ctx, d, fmt.Sprintf("%s %s %q [%s].", what, i.Role, clipRunes(i.Name, 80), ref))
+	})
+}
+
+// Hover moves the mouse over an element.
+func (s *Session) Hover(ctx context.Context, env Env, ref string) (string, error) {
+	return s.do(ctx, env, func(d Driver) (string, error) {
+		i, err := s.lookup(ref)
+		if err != nil {
+			return "", err
+		}
+		x, y, err := point(ctx, d, s.tab, i, ref)
+		if err != nil {
+			return "", err
+		}
+		if err := d.CDP(ctx, s.tab, "Input.dispatchMouseEvent", map[string]any{"type": "mouseMoved", "x": x, "y": y}, nil); err != nil {
+			return "", err
+		}
+		return s.after(ctx, d, fmt.Sprintf("Hovered over %s %q [%s].", i.Role, clipRunes(i.Name, 80), ref))
+	})
+}
+
+func resolve(ctx context.Context, d Driver, tab string, i refInfo, ref string) (string, func(), error) {
+	var r struct {
+		Object struct {
+			ObjectID string `json:"objectId"`
+		} `json:"object"`
+	}
+	if err := d.CDP(ctx, tab, "DOM.resolveNode", map[string]any{"backendNodeId": i.Backend}, &r); err != nil {
+		return "", func() {}, stale(err, ref)
+	}
+	id := r.Object.ObjectID
+	return id, func() {
+		_ = d.CDP(context.WithoutCancel(ctx), tab, "Runtime.releaseObject", map[string]any{"objectId": id}, nil)
+	}, nil
+}
+
+// Type replaces an input's text (and presses Enter when submit is set).
+func (s *Session) Type(ctx context.Context, env Env, ref, text string, submit bool) (string, error) {
+	return s.do(ctx, env, func(d Driver) (string, error) {
+		i, err := s.lookup(ref)
+		if err != nil {
+			return "", err
+		}
+		if _, _, err := point(ctx, d, s.tab, i, ref); err != nil {
+			return "", err
+		}
+		if err := d.CDP(ctx, s.tab, "DOM.focus", map[string]any{"backendNodeId": i.Backend}, nil); err != nil {
+			return "", stale(err, ref)
+		}
+		obj, release, err := resolve(ctx, d, s.tab, i, ref)
+		if err != nil {
+			return "", err
+		}
+		defer release()
+		_ = d.Call(ctx, s.tab, "selectAll", obj, nil, nil)
+		if text == "" {
+			_ = pressKey(ctx, d, s.tab, "Delete")
+		} else if err := d.CDP(ctx, s.tab, "Input.insertText", map[string]any{"text": text}, nil); err != nil {
+			return "", err
+		}
+		var ok bool
+		_ = d.Call(ctx, s.tab, "setValue", obj, []any{text}, &ok) // when key events did not reach the field
+		shown := fmt.Sprintf("%q", clipRunes(text, 60))
+		if i.Password {
+			shown = "the password"
+		}
+		did := fmt.Sprintf("Typed %s into %s %q [%s].", shown, i.Role, clipRunes(i.Name, 80), ref)
+		if submit {
+			if err := pressKey(ctx, d, s.tab, "Enter"); err != nil {
+				return "", err
+			}
+			did += " Pressed Enter."
+		}
+		return s.after(ctx, d, did)
+	})
+}
+
+// Select picks options in a <select> by value or visible label.
+func (s *Session) Select(ctx context.Context, env Env, ref string, values []string) (string, error) {
+	return s.do(ctx, env, func(d Driver) (string, error) {
+		i, err := s.lookup(ref)
+		if err != nil {
+			return "", err
+		}
+		obj, release, err := resolve(ctx, d, s.tab, i, ref)
+		if err != nil {
+			return "", err
+		}
+		defer release()
+		args := make([]any, 0, len(values))
+		for _, v := range values {
+			args = append(args, v)
+		}
+		var r struct {
+			Selected []string `json:"selected"`
+			Error    string   `json:"error"`
+		}
+		if err := d.Call(ctx, s.tab, "selectOptions", obj, []any{args}, &r); err != nil {
+			return "", err
+		}
+		if r.Error != "" {
+			return "", errors.New(r.Error)
+		}
+		return s.after(ctx, d, fmt.Sprintf("Selected %q in %s %q [%s].", strings.Join(r.Selected, ", "), i.Role, clipRunes(i.Name, 80), ref))
+	})
+}
+
+// Press presses a key in the focused element.
+func (s *Session) Press(ctx context.Context, env Env, key string) (string, error) {
+	return s.do(ctx, env, func(d Driver) (string, error) {
+		tab, err := s.curTab(ctx, d)
+		if err != nil {
+			return "", err
+		}
+		if err := pressKey(ctx, d, tab, key); err != nil {
+			return "", err
+		}
+		return s.after(ctx, d, "Pressed "+key+".")
+	})
+}
+
+// Wait waits for a time, for text to appear, or for text to go away.
+func (s *Session) Wait(ctx context.Context, env Env, sec float64, text, gone string) (string, error) {
+	return s.do(ctx, env, func(d Driver) (string, error) {
+		tab, err := s.curTab(ctx, d)
+		if err != nil {
+			return "", err
+		}
+		if text == "" && gone == "" {
+			sec = min(max(sec, 0.1), 30)
+			select {
+			case <-time.After(time.Duration(sec * float64(time.Second))):
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+			return s.after(ctx, d, fmt.Sprintf("Waited %.1f s.", sec))
+		}
+		if sec <= 0 {
+			sec = 15
+		}
+		end := time.Now().Add(time.Duration(min(sec, 60) * float64(time.Second)))
+		want, t := text != "", text
+		if !want {
+			t = gone
+		}
+		for {
+			var has bool
+			_ = d.Call(ctx, tab, "hasText", "", []any{t}, &has)
+			if has == want {
+				if want {
+					return s.after(ctx, d, fmt.Sprintf("%q appeared.", t))
+				}
+				return s.after(ctx, d, fmt.Sprintf("%q is gone.", t))
+			}
+			if time.Now().After(end) || ctx.Err() != nil {
+				if want {
+					return "", fmt.Errorf("%q did not appear within %.0f s", t, sec)
+				}
+				return "", fmt.Errorf("%q was still there after %.0f s", t, sec)
+			}
+			time.Sleep(300 * time.Millisecond)
+		}
+	})
+}
+
+// Tabs lists, opens, closes or switches tabs.
+func (s *Session) Tabs(ctx context.Context, env Env, action, id, url string) (string, error) {
+	return s.do(ctx, env, func(d Driver) (string, error) {
+		switch action {
+		case "new":
+			if url != "" && !strings.Contains(url, "://") {
+				url = "https://" + url
+			}
+			if err := CheckURL(url, d.Remote(), s.prefs().Deny); err != nil {
+				return "", err
+			}
+			t, err := d.NewTab(ctx, "")
+			if err != nil {
+				return "", err
+			}
+			s.tab = t.ID
+			if url != "" {
+				s.prepare(ctx, d, t.ID)
+				var r struct {
+					ErrorText string `json:"errorText"`
+				}
+				if err := d.CDP(ctx, t.ID, "Page.navigate", map[string]any{"url": url}, &r); err != nil {
+					return "", err
+				}
+				if r.ErrorText != "" {
+					return "", fmt.Errorf("could not open %s: %s", url, r.ErrorText)
+				}
+				waitReady(ctx, d, t.ID, 20*time.Second)
+			}
+			return s.after(ctx, d, "Opened a new tab ("+t.ID+") and switched to it.")
+		case "close":
+			if id == "" {
+				id = s.tab
+			}
+			if id == "" {
+				return "", errors.New("no tab to close")
+			}
+			if err := d.CloseTab(ctx, id); err != nil {
+				return "", err
+			}
+			s.clearTabRefs(id)
+			if s.tab == id {
+				s.tab = ""
+			}
+		case "select":
+			if id == "" {
+				return "", errors.New("give the id of the tab to switch to (from browser_tabs list)")
+			}
+			if err := d.SelectTab(ctx, id); err != nil {
+				return "", err
+			}
+			s.tab = id
+			return s.after(ctx, d, "Switched to tab "+id+".")
+		case "", "list":
+		default:
+			return "", fmt.Errorf("action must be list, new, close or select")
+		}
+		tabs, err := d.Tabs(ctx)
+		if err != nil {
+			return "", err
+		}
+		var b strings.Builder
+		b.WriteString(s.header(d))
+		if len(tabs) == 0 {
+			b.WriteString("No tabs open (browser_navigate opens one).")
+		}
+		for _, t := range tabs {
+			cur := "  "
+			if t.ID == s.tab {
+				cur = "* "
+			}
+			fmt.Fprintf(&b, "%s[%s] %s — %s\n", cur, t.ID, clipRunes(oneLine(t.Title), 80), t.URL)
+		}
+		if len(tabs) > 0 {
+			b.WriteString("(* = the tab your actions go to)")
+		}
+		return b.String(), nil
+	})
+}
+
+// Screenshot captures the current tab as JPEG.
+func (s *Session) Screenshot(ctx context.Context, env Env) ([]byte, string, error) {
+	var jpg []byte
+	out, err := s.do(ctx, env, func(d Driver) (string, error) {
+		if s.prefs().Screenshots == "off" {
+			return "", errors.New("screenshots are turned off in Settings > Browser; use browser_snapshot instead")
+		}
+		tab, err := s.curTab(ctx, d)
+		if err != nil {
+			return "", err
+		}
+		pi := s.info(ctx, d, tab)
+		if d.Remote() {
+			_ = d.CDP(ctx, tab, "Page.bringToFront", nil, nil)
+		}
+		var r struct {
+			Data string `json:"data"`
+		}
+		if err := d.CDP(ctx, tab, "Page.captureScreenshot", map[string]any{"format": "jpeg", "quality": 72}, &r); err != nil {
+			return "", err
+		}
+		jpg, err = base64.StdEncoding.DecodeString(r.Data)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Screenshot of %s (%s, %d KB) from %s attached.", pi.URL, clipRunes(pi.Title, 80), len(jpg)/1024, d.Label()), nil
+	})
+	return jpg, out, err
+}
+
+// Label names the chat's current browser (for the tool result of browser_use).
+func (s *Session) Label() string {
+	t, _, err := s.m.Current(s.chat)
+	if err != nil {
+		return err.Error()
+	}
+	name, online := s.m.Describe(t)
+	if t.Device == 0 {
+		return "the server's headless Chromium"
+	}
+	state := "offline"
+	if online {
+		state = "online"
+	}
+	return fmt.Sprintf("your PC's Chrome %q (%s)", name, state)
+}

@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/sahand363/sark/internal/app"
+	"github.com/sahand363/sark/internal/browser"
+	"github.com/sahand363/sark/internal/devices"
 	"github.com/sahand363/sark/internal/gh"
 	"github.com/sahand363/sark/internal/llm"
 	"github.com/sahand363/sark/internal/secret"
@@ -36,11 +38,23 @@ type Agent struct {
 
 	// OnStart, when set, is called for every new run (Telegram follows runs with it).
 	OnStart func(*Run)
+
+	// Devices is the relay to the user's paired PCs (Chrome extension).
+	Devices *devices.Hub
+	// Browsers holds each chat's persistent browser session.
+	Browsers *browser.Manager
 }
 
 // New creates the agent manager.
 func New(st *store.Store, box *secret.Box) *Agent {
 	a := &Agent{st: st, box: box, runs: map[int64]*Run{}}
+	a.Devices = devices.NewHub(st)
+	a.Browsers = browser.NewManager(st, a.Devices)
+	a.Devices.OnEvent = a.Browsers.OnDeviceEvent
+	a.Devices.Config = func(store.Device) any {
+		set, _ := st.GetSettings()
+		return map[string]any{"deny": set.Browser.Deny}
+	}
 	a.Pool = sshx.NewPool(func(id int64, key string) {
 		if err := st.SetServerHostKey(id, key); err != nil {
 			log.Printf("store host key: %v", err)
@@ -803,6 +817,9 @@ func sanitize(in []llm.Message) []llm.Message {
 
 func (a *Agent) needsApproval(e *runEnv, tc llm.ToolCall, args map[string]any) bool {
 	mode := e.settings.ApprovalMode
+	if a.browserNeedsApproval(e, tc.Name, args) {
+		return true
+	}
 	switch tc.Name {
 	case "shell":
 		return mode == "all" || (mode == "safe" && !IsSafeCommand(str(args, "command")))
@@ -913,6 +930,9 @@ func (a *Agent) runTool(ctx context.Context, e *runEnv, name string, args map[st
 	if isAdminTool(name) {
 		return a.adminTool(ctx, name, args)
 	}
+	if sessionToolNames[name] {
+		return a.browserTool(ctx, e, name, args)
+	}
 	switch name {
 	case "read_file":
 		return toolReadFile(e.conf, args)
@@ -1016,6 +1036,9 @@ func (a *Agent) runTool(ctx context.Context, e *runEnv, name string, args map[st
 		}
 		return b.String(), nil
 	case "browser_screenshot":
+		if strings.TrimSpace(str(args, "url")) == "" {
+			return a.sessionScreenshot(ctx, e, args)
+		}
 		if !e.settings.BrowserEnabled {
 			return "", errors.New("the browser is turned off in Settings")
 		}
@@ -1206,6 +1229,7 @@ func (a *Agent) systemPrompt(e *runEnv) string {
 		}
 		b.WriteString("- Web tools exit through the user's other server (exit proxy) " + rule + "; pass via:\"proxy\" to force it for a site that blocks this server's IP, or via:\"direct\" to skip it. Shell commands (curl etc.) do not use it.\n")
 	}
+	b.WriteString(a.browserPrompt(e))
 	if e.settings.MemoryEnabled {
 		b.WriteString("\n## Memory\nYou keep short notes about the user across chats. The user can see, edit and delete them in Settings > Memory.\n")
 		b.WriteString("- Save with memory_save durable things the user tells you or clearly prefers, as soon as you learn them (their stack, conventions, servers, how they like answers). One fact per memory. Never save secrets, passwords, keys or one-off task details.\n")
@@ -1272,7 +1296,14 @@ func (a *Agent) SetGitHubToken(tok string) error {
 
 func (a *Agent) tools(e *runEnv) []llm.ToolDef {
 	t := ToolDefs(len(e.servers) > 0)
-	t = append(t, WebToolDefs(e.settings.BrowserEnabled && webtool.Find() != "", a.ExitProxyConfig(e.settings).Active())...)
+	server, devs := a.browserAvailable(e)
+	t = append(t, WebToolDefs(server, a.ExitProxyConfig(e.settings).Active())...)
+	if server || len(devs) > 0 {
+		t = append(t, BrowserToolDefs()...)
+		if !server {
+			t = append(t, screenshotToolDef(false))
+		}
+	}
 	t = append(t, ArchiveToolDef())
 	if len(e.servers) > 0 {
 		t = append(t, ServerToolDefs()...)

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+<header>
+  <img src="icons/icon32.png" alt="">
+  <strong>sark</strong>
+  <span class="spacer"></span>
+  <span id="dot" class="dot" title="Connection"></span>
+</header>
+
+<p id="status" class="status">…</p>
+<p id="err" class="err hidden"></p>
+
+<section id="prompts" class="hidden"></section>
+
+<form id="pairForm" class="hidden">
+  <label>Panel address
+    <input name="panel" placeholder="https://your-server:8686" autocomplete="url" required>
+  </label>
+  <label>Pairing code (Settings → Browser → Pair a device)
+    <input name="code" placeholder="ABCD2345" autocomplete="off" maxlength="12" required>
+  </label>
+  <label>Name for this PC
+    <input name="name" maxlength="60" required>
+  </label>
+  <button class="primary" type="submit">Pair</button>
+</form>
+
+<section id="paired" class="hidden">
+  <div class="row"><span class="muted">This PC</span><b id="devName"></b></div>
+  <div class="row"><span class="muted">Panel</span><span id="panel" class="mono"></span></div>
+  <p id="plain" class="warn hidden">The panel uses plain http: the connection (and this PC's token) is not encrypted. Use https if you can.</p>
+  <label class="switch"><input type="checkbox" id="enabled"> Allow sark on this PC</label>
+  <p class="muted small">sark only works in tabs of the orange <b>sark</b> group. Chrome shows a “started debugging” bar while it does; closing that bar stops it.</p>
+  <div class="buttons">
+    <button id="stop" class="danger" title="Stop what sark is doing in this Chrome right now">Stop</button>
+    <button id="share" title="Move the tab you are looking at into the sark group so sark may use it">Share this tab</button>
+  </div>
+  <p id="controlling" class="muted small"></p>
+  <div class="foot">
+    <button id="reconnect" class="link">Reconnect</button>
+    <button id="unpair" class="link">Unpair</button>
+  </div>
+</section>
+<p class="muted small ver" id="ver"></p>
+<script src="popup.js"></script>
+</body>
+</html>

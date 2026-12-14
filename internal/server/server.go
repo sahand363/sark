@@ -116,6 +116,7 @@ func Run(ctx context.Context) error {
 	case err := <-errc:
 		return err
 	case <-ctx.Done():
+		s.ag.Browsers.CloseAll()
 		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		return srv.Shutdown(sctx)
@@ -217,6 +218,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /proxy-setup/{token}/{file}", s.serveProxySetup) // token is the permission, no login
 	mux.HandleFunc("POST /api/login", s.handleLogin)
 	mux.HandleFunc("POST /api/logout", s.handleLogout)
+	mux.Handle("GET /api/devices/ws", s.ag.Devices.Handler()) // device token or pairing code, no panel login
 
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/me", s.handleMe)
@@ -273,6 +275,16 @@ func (s *Server) routes() http.Handler {
 	api.HandleFunc("PUT /api/exit-proxy", s.putExitProxy)
 	api.HandleFunc("POST /api/exit-proxy/setup", s.setupExitProxy)
 	api.HandleFunc("POST /api/exit-proxy/test", s.testExitProxy)
+	api.HandleFunc("GET /api/devices", s.listDevices)
+	api.HandleFunc("POST /api/devices/pair-code", s.newPairCode)
+	api.HandleFunc("DELETE /api/devices/pair-code", s.cancelPairCode)
+	api.HandleFunc("PUT /api/devices/{id}", s.updateDevice)
+	api.HandleFunc("DELETE /api/devices/{id}", s.revokeDevice)
+	api.HandleFunc("GET /api/browser/prefs", s.getBrowserPrefs)
+	api.HandleFunc("PUT /api/browser/prefs", s.putBrowserPrefs)
+	api.HandleFunc("GET /api/extension.zip", s.extensionZip)
+	api.HandleFunc("GET /api/chats/{id}/browser", s.chatBrowser)
+	api.HandleFunc("PUT /api/chats/{id}/browser", s.setChatBrowser)
 	api.HandleFunc("GET /api/telegram", s.telegramStatus)
 	api.HandleFunc("PUT /api/telegram", s.putTelegram)
 	api.HandleFunc("POST /api/telegram/unpair", s.unpairTelegram)

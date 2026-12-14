@@ -567,3 +567,16 @@ func browserProxy(ctx context.Context, target string) (args []string, cleanup fu
 	// loopback is never proxied by Chromium; keep private networks off it too
 	return []string{"--proxy-server=http://" + f.addr(), "--proxy-bypass-list=<local>;10.0.0.0/8;172.16.0.0/12;192.168.0.0/16;169.254.0.0/16"}, cleanup, check, nil
 }
+
+// BrowserProxyArgs is browserProxy for the persistent browser sessions in
+// package browser: Chromium flags, a cleanup and a post-run check.
+func BrowserProxyArgs(ctx context.Context, target string) (args []string, cleanup func(), check func() error, err error) {
+	return browserProxy(ctx, target)
+}
+
+// BrowserRouteMode names how a browser started now would route its traffic
+// ("direct", "all" or "rule"), so a long-lived browser can be restarted when
+// the exit-proxy rule or the call's via changes.
+func BrowserRouteMode(ctx context.Context) (string, error) {
+	return routeFrom(ctx).browserMode()
+}

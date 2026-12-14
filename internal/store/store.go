@@ -92,6 +92,10 @@ func Open(dir string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
+	if err := st.initDevices(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
 	return st, nil
 }
 
@@ -185,6 +189,7 @@ type Settings struct {
 	MemoryAuto         string           `json:"memory_auto"`        // "" (on) | "off": review each finished task for things to remember
 	BrowserEnabled     bool             `json:"browser_enabled"`    // browser_open tool (needs Chromium)
 	ExitProxy          ExitProxy        `json:"exit_proxy"`         // browse through another server (password kept encrypted in kv)
+	Browser            BrowserPrefs     `json:"browser"`            // which browser the agent drives, PC Chrome rules
 	Pricing            map[string]Price `json:"pricing"`
 }
 
@@ -197,6 +202,28 @@ type ExitProxy struct {
 	Mode    string   `json:"mode"`     // off | listed | all
 	Domains []string `json:"domains"`  // listed sites (a host matches an entry or its subdomains)
 	AllowIP string   `json:"allow_ip"` // this sark server's public IP for the proxy's allowlist ("" = detect)
+}
+
+// BrowserPrefs are the Settings > Browser choices.
+type BrowserPrefs struct {
+	Default     string   `json:"default"`      // "server" | "device:<id>" | "ask"
+	Deny        []string `json:"deny"`         // sites the agent may never open in the PC's Chrome (and subdomains)
+	Screenshots string   `json:"screenshots"`  // off | on (when the agent asks) | always (after every action)
+	AskPassword bool     `json:"ask_password"` // typing into a password field needs approval in chat
+	Set         bool     `json:"set"`          // saved at least once (so an emptied deny list stays empty)
+}
+
+// DefaultBrowserDeny is the starting deny list: e-mail, account and payment
+// pages, where a mistake costs the most.
+func DefaultBrowserDeny() []string {
+	return []string{"mail.google.com", "accounts.google.com", "myaccount.google.com", "passwords.google.com",
+		"outlook.live.com", "outlook.office.com", "outlook.office365.com", "login.live.com", "mail.yahoo.com",
+		"paypal.com", "shaparak.ir", "bmi.ir", "bankmellat.ir", "banksepah.ir", "bank-maskan.ir", "postbank.ir"}
+}
+
+// DefaultBrowserPrefs: server browser, default deny list, screenshots on request.
+func DefaultBrowserPrefs() BrowserPrefs {
+	return BrowserPrefs{Default: "server", Deny: DefaultBrowserDeny(), Screenshots: "on", AskPassword: true}
 }
 
 // ExitProxyPassKey is the kv key of the encrypted exit-proxy password.
@@ -249,6 +276,7 @@ func DefaultSettings() Settings {
 		MaxOutputTokens:    8192,
 		MemoryEnabled:      true,
 		ExitProxy:          DefaultExitProxy(),
+		Browser:            DefaultBrowserPrefs(),
 		Pricing:            DefaultPricing(),
 	}
 }
@@ -287,6 +315,19 @@ func (s *Store) GetSettings() (Settings, error) {
 	}
 	if st.AllowedDirs == nil {
 		st.AllowedDirs = []string{}
+	}
+	if bp := &st.Browser; !bp.Set {
+		*bp = DefaultBrowserPrefs()
+	} else {
+		if bp.Default == "" {
+			bp.Default = "server"
+		}
+		if bp.Screenshots == "" {
+			bp.Screenshots = "on"
+		}
+		if bp.Deny == nil {
+			bp.Deny = []string{}
+		}
 	}
 	ep, def := &st.ExitProxy, DefaultExitProxy()
 	if ep.Port == 0 {

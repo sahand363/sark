@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sahand363/sark/extension"
 	"github.com/sahand363/sark/internal/app"
 	"github.com/sahand363/sark/internal/certs"
 	"github.com/sahand363/sark/internal/config"
@@ -55,6 +56,8 @@ func Main(args []string) int {
 			err = installBrowserUnits(cfg)
 		}
 		ensureGit()
+	case "extension-zip":
+		err = cmdExtensionZip(args[1:])
 	case "version", "--version", "-v":
 		fmt.Printf("%s %s\n", app.Name, app.Version)
 	case "help", "--help", "-h":
@@ -84,8 +87,20 @@ Usage:
   %[1]s renew-cert      renew the certificate (--if-needed for timers)
   %[1]s update          update to the latest GitHub release
   %[1]s proxy           run an exit proxy on another server (see --help)
+  %[1]s extension-zip FILE  write the Chrome extension zip (also in Settings > Browser)
   %[1]s version         print version
 `, n, app.Version)
+}
+
+func cmdExtensionZip(args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: extension-zip FILE")
+	}
+	b, err := extension.Zip()
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(args[0], b, 0o644)
 }
 
 func cmdServe() error {
