@@ -1,0 +1,461 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Agent</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="icon" type="image/png" sizes="32x32" href="/icon-32.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="theme-color" content="#6a6fe3">
+</head>
+<body>
+
+<!-- Login -->
+<section id="login" class="login hidden">
+  <form id="loginForm" class="card login-card">
+    <h1 class="brand"><img src="/icon.svg" class="logo" alt=""><span data-appname>agent</span></h1>
+    <label>Username<input name="username" autocomplete="username" required></label>
+    <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+    <button class="primary" type="submit">Sign in</button>
+    <p class="error" id="loginError"></p>
+  </form>
+</section>
+
+<!-- App -->
+<div id="app" class="app hidden">
+  <aside id="sidebar" class="sidebar">
+    <div class="side-head">
+      <span class="brand"><img src="/icon.svg" class="logo" alt=""><span data-appname>agent</span></span>
+      <span class="spacer"></span>
+      <button class="icon" id="btnTheme" title="Theme">◐</button>
+      <button class="icon" id="btnDir" title="Text direction (RTL/LTR)">⇄</button>
+    </div>
+    <div class="side-actions">
+      <button class="primary" id="btnNewChat">+ New chat</button>
+      <button id="btnNewProject">+ Project</button>
+    </div>
+    <nav id="navList" class="nav"></nav>
+    <div class="side-foot">
+      <button id="btnSettings">⚙ Settings</button>
+      <button id="btnLogout" class="ghost">Log out</button>
+      <div class="muted small" id="versionLine"></div>
+    </div>
+  </aside>
+
+  <main id="main" class="main">
+    <div id="empty" class="empty">
+      <div>
+        <h2 data-appname>agent</h2>
+        <p class="muted">Start a new chat or pick one from the sidebar.</p>
+      </div>
+    </div>
+
+    <!-- Project view -->
+    <section id="projectView" class="project-view hidden">
+      <header class="chat-head">
+        <button class="icon only-mobile" data-toggle-sidebar>☰</button>
+        <strong id="projectTitle">Project</strong>
+        <div class="seg" id="projectTabs">
+          <button type="button" data-ptab="files" class="on">📁 Files</button>
+          <button type="button" data-ptab="settings">⚙ Settings</button>
+        </div>
+        <span class="spacer"></span>
+        <button class="icon" data-toggle-trace title="Behind the scenes">⟨/⟩</button>
+      </header>
+      <div id="filesPane" class="files-pane">
+        <aside class="ftree-wrap">
+          <div class="ftree-bar">
+            <span class="muted small ellipsis" id="fRoot" dir="ltr"></span>
+            <span class="spacer"></span>
+            <button type="button" class="icon sm" id="fNewFile" title="New file">＋</button>
+            <button type="button" class="icon sm" id="fNewDir" title="New folder">🗀</button>
+            <button type="button" class="icon sm" id="fRefresh" title="Refresh">↻</button>
+          </div>
+          <div id="fTree" class="ftree" dir="ltr"></div>
+        </aside>
+        <div class="feditor">
+          <div class="fe-bar">
+            <span id="fePath" class="fe-path" dir="ltr">Open a file from the tree</span>
+            <span id="feDirty" class="badge hidden">● unsaved</span>
+            <span class="spacer"></span>
+            <span id="feMsg" class="muted small"></span>
+            <button type="button" id="feReload" class="ghost" disabled>Reload</button>
+            <button type="button" id="feSave" class="primary" disabled>Save</button>
+          </div>
+          <div class="fe-body">
+            <pre id="feGutter" class="fe-gutter" aria-hidden="true"></pre>
+            <textarea id="feText" class="fe-text" spellcheck="false" wrap="off" dir="ltr" disabled></textarea>
+          </div>
+          <div class="fe-foot muted small" id="feFoot">Edits you save here are shown to the agent as a diff with your next message in this project.</div>
+        </div>
+      </div>
+      <form id="projectForm" class="card form narrow hidden">
+        <label>Name<input name="name" required></label>
+        <label>Working directory (on host, inside an allowed directory)<input name="workdir" dir="ltr" placeholder="/var/lib/agent/workspace/myproject"></label>
+        <label>Default remote server<select name="server_id"></select></label>
+        <label>Project instructions<textarea name="instructions" rows="6" dir="auto"></textarea></label>
+        <fieldset class="gh-box">
+          <legend>GitHub</legend>
+          <label>Repository (owner/name, empty = not connected)<input name="github_repo" dir="ltr" placeholder="sahand363/my-app"></label>
+          <div class="grid2">
+            <label>When the work is done
+              <select name="github_mode">
+                <option value="pr">Open a pull request (I merge it)</option>
+                <option value="push">Push directly to the base branch</option>
+              </select>
+            </label>
+            <label>Base branch (empty = repository default)<input name="github_branch" dir="ltr" placeholder="main"></label>
+          </div>
+          <p class="muted small" id="ghProjectHint"></p>
+          <div class="row"><button type="button" id="btnProjectGhTest">Test GitHub access</button><span class="muted small" id="ghProjectMsg"></span></div>
+        </fieldset>
+        <div class="row">
+          <button class="primary" type="submit">Save project</button>
+          <button type="button" id="btnProjectNewChat">+ New chat in project</button>
+          <span class="spacer"></span>
+          <button type="button" class="danger" id="btnProjectDelete">Delete</button>
+        </div>
+        <p class="muted small" id="projectMsg"></p>
+      </form>
+    </section>
+
+    <!-- Chat view -->
+    <section id="chatView" class="chat-view hidden">
+      <header class="chat-head">
+        <button class="icon only-mobile" data-toggle-sidebar>☰</button>
+        <input id="chatTitle" class="title-input" dir="auto" title="Rename">
+        <span class="spacer"></span>
+        <button id="workingBtn" class="working hidden" title="What sark is doing — open Behind the scenes"><span class="pulse"></span><span class="wl-text">Thinking</span><span class="wl-count muted"></span></button>
+        <span id="chatState" class="badge"></span>
+        <span id="chatTokens" class="cost" dir="ltr" title="Total tokens used in this chat (input / output)"></span>
+        <span id="chatCost" class="cost" title="Total cost of this chat"></span>
+        <label class="cap" title="Cost cap for this chat (USD)">cap $<input id="chatCap" type="number" min="0" step="0.5"></label>
+        <button class="icon" data-toggle-trace title="Behind the scenes">⟨/⟩</button>
+        <button class="icon only-mobile" id="btnChatMore" title="Model, project and cost cap">⋯</button>
+        <button class="icon hidden" id="btnChatFiles" title="Project files">📁</button>
+        <button class="icon danger-icon" id="btnChatDelete" title="Delete this chat">🗑</button>
+      </header>
+      <div class="model-bar">
+        <select id="chatProvider" title="Provider"></select>
+        <select id="chatModel" dir="ltr" title="Model"></select>
+        <select id="chatProject" title="Project"></select>
+        <button type="button" id="btnMakeDefault" title="Use this model for new chats">★ Make default</button>
+      </div>
+      <div id="messages" class="messages hide-steps"></div>
+      <div id="planBox" class="plan hidden"></div>
+      <div id="banner" class="banner hidden"></div>
+      <div id="attachList" class="attach-list hidden"></div>
+      <form id="composer" class="composer">
+        <input type="file" id="fileInput" multiple class="hidden">
+        <button type="button" id="btnAttach" class="attach-btn" title="Attach images or text files (you can also paste or drop them)"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.4 11.1l-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"/></svg></button>
+        <textarea id="input" rows="1" dir="auto" placeholder="Message… (Enter to send, Shift+Enter for a new line)"></textarea>
+        <div class="composer-actions">
+          <button type="submit" class="primary" id="btnSend">Send</button>
+          <button type="button" id="btnInterrupt" class="hidden" title="Stop only the current step (e.g. a long command) so the agent reads your new message now">Interrupt step</button>
+          <button type="button" id="btnPause" class="hidden">Pause</button>
+          <button type="button" id="btnStop" class="danger hidden">Stop</button>
+          <button type="button" id="btnResume" class="hidden">Resume</button>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <aside id="trace" class="trace hidden">
+    <div class="trace-head">
+      <strong>Behind the scenes</strong>
+      <span class="spacer"></span>
+      <label class="small muted steps-toggle" title="Show tool steps and token usage inside the chat"><input type="checkbox" id="showSteps"> steps in chat</label>
+      <button class="icon" id="btnTraceRefresh" title="Refresh">↻</button>
+      <button class="icon" data-toggle-trace title="Close">✕</button>
+    </div>
+    <div id="traceList" class="trace-list" dir="ltr"></div>
+  </aside>
+</div>
+
+<!-- Settings -->
+<div id="settings" class="overlay hidden">
+  <div class="sheet">
+    <header class="sheet-head">
+      <strong>Settings</strong>
+      <nav class="tabs">
+        <button data-tab="general" class="active">General</button>
+        <button data-tab="providers">Providers</button>
+        <button data-tab="servers">Servers</button>
+        <button data-tab="memory">Memory</button>
+        <button data-tab="github">GitHub</button>
+        <button data-tab="telegram">Telegram</button>
+        <button data-tab="persona">Persona bot</button>
+        <button data-tab="pricing">Pricing</button>
+      </nav>
+      <span class="spacer"></span>
+      <button class="icon" id="btnCloseSettings">✕</button>
+    </header>
+
+    <div class="tab" id="tab-general">
+      <div id="hostInfo" class="card host-info"></div>
+      <div class="card form" id="webCard">
+        <h3>Web access</h3>
+        <p class="muted small">The agent can always read pages with <code>web_fetch</code> (plain download, no JavaScript).</p>
+        <label class="check"><input type="checkbox" id="browserEnabled"> Chromium browser — open pages that need JavaScript (about 200 MB, installed automatically)</label>
+        <p class="small" id="browserMsg"></p>
+        <div class="row"><button type="button" class="ghost hidden" id="btnBrowserRemove">Remove Chromium</button></div>
+      </div>
+      <form id="generalForm" class="form">
+        <div class="card subtle form">
+          <h3>Default model for all chats</h3>
+          <div class="grid2">
+            <label>Provider<select name="default_provider_id"></select></label>
+            <label>Model<select name="default_model" dir="ltr"></select></label>
+          </div>
+          <label class="check"><input type="checkbox" name="apply_all"> Also switch every existing chat to this model when I press Save</label>
+          <p class="muted small">New chats start with this model. You can still change the model inside any chat.</p>
+        </div>
+        <div class="card subtle form">
+          <h3>Backup models</h3>
+          <p class="muted small">If a chat's model stops working (out of credit, rate limit, key rejected, server down), sark waits 1 minute, then switches that chat to the next model in this list and keeps working. Slow thinking is not an error: sark only gives up on a model that sends nothing at all for the time below. Up to 10, tried top to bottom.</p>
+          <div id="fallbackList" class="fb-list"></div>
+          <button type="button" class="btn" id="btnAddFallback">+ Add backup model</button>
+          <label>Also switch when the model sends nothing for
+            <select name="switch_after_sec">
+              <option value="600">10 minutes</option>
+              <option value="1200">20 minutes</option>
+              <option value="1800">30 minutes (recommended)</option>
+              <option value="3600">1 hour</option>
+              <option value="0">Never (wait as long as it takes)</option>
+            </select>
+          </label>
+          <p class="muted small">Any error switches at once. If every model fails, sark waits a minute and goes through the list again (twice). Slow "thinking" models may need a longer wait.</p>
+        </div>
+        <div class="grid2">
+          <label>Approval mode — host
+            <select name="approval_mode">
+              <option value="autonomous">Autonomous (no approvals)</option>
+              <option value="safe">Safe commands auto, others need approval</option>
+              <option value="all">Approve every command &amp; file change</option>
+            </select>
+          </label>
+          <label>Approval mode — personal/remote servers
+            <select name="remote_approval_mode">
+              <option value="autonomous">Autonomous (no approvals)</option>
+              <option value="safe">Safe commands auto, others need approval</option>
+              <option value="all">Approve every command &amp; file write</option>
+            </select>
+          </label>
+          <label>Agent behaviour
+            <select name="agent_style">
+              <option value="ask">Ask me when unclear or risky</option>
+              <option value="autonomous">Fully autonomous</option>
+            </select>
+          </label>
+          <label>Auto-summarization
+            <select name="summarize_level">
+              <option value="off">Off</option>
+              <option value="light">Light (at 85% of context)</option>
+              <option value="medium">Medium (at 70%) — default</option>
+              <option value="aggressive">Aggressive (at 55%)</option>
+              <option value="lean">Lean — summary + last few messages only (cheapest)</option>
+            </select>
+          </label>
+          <label>Max context sent per request
+            <select name="context_budget">
+              <option value="0">Model limit (from pricing table)</option>
+              <option value="16000">16k tokens (~12k words)</option>
+              <option value="32000">32k tokens (~24k words)</option>
+              <option value="64000">64k tokens (~48k words) — recommended</option>
+              <option value="100000">100k tokens</option>
+              <option value="200000">200k tokens</option>
+            </select>
+          </label>
+          <label>Default cost cap per chat (USD)<input name="default_cost_cap" type="number" min="0" step="0.5"></label>
+          <label>Shell timeout (seconds)<input name="shell_timeout_sec" type="number" min="10"></label>
+          <label>Max steps per run<input name="max_steps" type="number" min="1"></label>
+          <label>Max output tokens per call<input name="max_output_tokens" type="number" min="256"></label>
+        </div>
+        <label>Allowed directories on this host (one absolute path per line). All host file access and shell commands are confined here.
+          <textarea name="allowed_dirs" rows="4" dir="ltr"></textarea>
+        </label>
+        <label>Custom instructions (added to every chat's system prompt)
+          <textarea name="custom_instructions" rows="4" dir="auto"></textarea>
+        </label>
+        <div class="row"><button class="primary" type="submit">Save</button><span class="muted small" id="generalMsg"></span></div>
+        <p class="muted small" id="sandboxNote"></p>
+      </form>
+    </div>
+
+    <div class="tab hidden" id="tab-providers">
+      <div id="providerList" class="list"></div>
+      <form id="providerForm" class="card form">
+        <h3 id="providerFormTitle">Add provider</h3>
+        <input type="hidden" name="id">
+        <div class="grid2">
+          <label>Name<input name="name" required placeholder="My Anthropic"></label>
+          <label>Type
+            <select name="kind">
+              <option value="anthropic">Anthropic (native API)</option>
+              <option value="openai">OpenAI</option>
+              <option value="gemini">Google Gemini</option>
+              <option value="openai_compat">OpenAI-compatible (OpenRouter, Ollama, vLLM…)</option>
+            </select>
+          </label>
+          <label>Base URL<input name="base_url" dir="ltr" placeholder="default"></label>
+          <label>API key<input name="api_key" type="password" autocomplete="new-password" dir="ltr"></label>
+          <label>Default model
+            <span class="row nowrap"><select name="default_model" dir="ltr"></select><button type="button" id="providerFetchModels">Load models</button></span>
+          </label>
+        </div>
+        <div class="row"><button class="primary" type="submit">Save</button><button type="button" class="ghost" id="providerReset">Clear form</button><span class="muted small" id="providerMsg"></span></div>
+      </form>
+    </div>
+
+    <div class="tab hidden" id="tab-servers">
+      <div id="serverList" class="list"></div>
+      <form id="serverForm" class="card form">
+        <h3 id="serverFormTitle">Add server</h3>
+        <input type="hidden" name="id">
+        <div class="grid2">
+          <label>Name (used by the agent)<input name="name" required placeholder="vps1" dir="ltr"></label>
+          <label>Host<input name="host" required dir="ltr"></label>
+          <label>Port<input name="port" type="number" value="22"></label>
+          <label>Username<input name="username" required dir="ltr" value="root"></label>
+          <label>Auth
+            <select name="auth_type"><option value="password">Password</option><option value="key">Private key</option></select>
+          </label>
+          <label data-auth="password">Password<input name="password" type="password" autocomplete="new-password"></label>
+        </div>
+        <label data-auth="key" class="hidden">Private key (PEM / OpenSSH)<textarea name="private_key" rows="5" dir="ltr"></textarea></label>
+        <label data-auth="key" class="hidden">Key passphrase (optional)<input name="passphrase" type="password" autocomplete="new-password"></label>
+        <label class="check"><input type="checkbox" name="full_access"> Full shell access — run any command and write any file on this server without asking me</label>
+        <label class="check"><input type="checkbox" name="reset_host_key"> Forget stored host key (re-trust on next connect)</label>
+        <div class="row"><button class="primary" type="submit">Save</button><button type="button" class="ghost" id="serverReset">Clear form</button><span class="muted small" id="serverMsg"></span></div>
+      </form>
+    </div>
+
+    <div class="tab hidden" id="tab-memory">
+      <div class="card form">
+        <h3>What sark remembers about you</h3>
+        <label class="check"><input type="checkbox" id="memEnabled"> Let sark remember things about me across chats</label>
+        <label class="check"><input type="checkbox" id="memAuto"> After each task, review the chat and save what is worth remembering (one small extra request)</label>
+        <p class="muted small">These notes go into every chat's instructions. sark adds them when it learns something lasting (your stack, servers, projects, conventions, how you like answers). Edit or delete anything here; nothing else about you is kept besides your chats.</p>
+        <div id="memList" class="mem-list"></div>
+        <form id="memAdd" class="row"><input name="text" dir="auto" placeholder="Add a note, e.g. I prefer Go and short answers" style="flex:1"><button class="primary" type="submit">Add</button></form>
+        <div class="row"><span class="spacer"></span><button type="button" class="danger" id="btnMemClear">Forget everything</button></div>
+      </div>
+    </div>
+
+    <div class="tab hidden" id="tab-telegram">
+      <div class="card form">
+        <h3>Telegram</h3>
+        <p id="tgStatus" class="small">…</p>
+        <div id="tgPair" class="tg-pair hidden"></div>
+        <p class="muted small">Chat with sark from Telegram just like here: send messages, photos and text files, approve actions with buttons, and get a message when a task finishes. No public address is needed.</p>
+        <ol class="muted small">
+          <li>In Telegram open <b>@BotFather</b>, send <code>/newbot</code>, pick a name and a username ending in <code>bot</code>.</li>
+          <li>Copy the token it gives you and paste it below.</li>
+          <li>Open your new bot in Telegram and send it the pairing code that appears here. Only that Telegram account can use the bot.</li>
+        </ol>
+        <form id="tgForm" class="row">
+          <input name="token" type="password" dir="ltr" autocomplete="off" placeholder="123456789:AA…" style="flex:1">
+          <button class="primary" type="submit">Save token</button>
+          <button type="button" class="danger" id="btnTgRemove">Remove</button>
+        </form>
+        <form id="tgProxyForm" class="row">
+          <input name="proxy" dir="ltr" autocomplete="off" placeholder="Proxy (optional): socks5://127.0.0.1:1080" style="flex:1">
+          <button type="submit">Save proxy</button>
+        </form>
+        <p class="muted small">Only needed if this server cannot reach api.telegram.org directly.</p>
+        <label class="check"><input type="checkbox" id="tgNotify"> Tell me on Telegram when a task in any chat finishes, stops or needs approval</label>
+        <p class="muted small" id="tgMsg"></p>
+        <button type="button" id="btnTgUnpair" class="hidden">Pair a different Telegram account</button>
+      </div>
+    </div>
+
+    <div class="tab hidden" id="tab-persona">
+      <div class="card form">
+        <h3>Persona bot</h3>
+        <p id="pbStatus" class="small">…</p>
+        <p class="muted small">A second, public Telegram bot that talks like you. Anyone can chat with it; it has no commands, can't touch this server, and only chats and searches the web. Its conversations are kept here only, not in your sark chats. Create a new bot with <b>@BotFather</b> (not your main one) and paste its token.</p>
+        <form id="pbTokenForm" class="row">
+          <input name="token" type="password" dir="ltr" autocomplete="off" placeholder="Persona bot token 123456789:AA…" style="flex:1">
+          <button class="primary" type="submit">Save token</button>
+          <button type="button" class="danger" id="btnPbRemove">Remove</button>
+        </form>
+        <form id="pbForm">
+          <label class="check"><input type="checkbox" name="enabled"> Bot is on</label>
+          <div class="row">
+            <label style="flex:1">Provider<select name="provider_id"></select></label>
+            <label style="flex:1">Model<select name="model"></select></label>
+          </div>
+          <label>Thinking effort (for thinking models)<select name="effort">
+            <option value="">Model default</option><option value="none">None</option><option value="low">Low (recommended for chat)</option><option value="medium">Medium</option><option value="high">High</option></select></label>
+          <p class="muted small">Thinking is billed as output tokens. Chatting rarely needs it; your samples, not thinking, give it your voice. If a model doesn't accept this setting, it's skipped.</p>
+          <label>Your name as it appears in the conversations below<input name="owner_name" dir="auto" placeholder="e.g. Sahand"></label>
+          <label>About you and how the bot should behave<textarea name="persona" rows="4" dir="auto" placeholder="Who you are, what you like talking about, what to avoid, anything it should know…"></textarea></label>
+          <label>Your conversations to learn from <span class="muted small" id="pbSampleCount"></span><textarea name="samples" rows="10" dir="auto" placeholder="Paste chats between you and other people, e.g.&#10;Sahand: سلام چطوری؟&#10;Ali: خوبم تو چطوری&#10;…"></textarea></label>
+          <div class="row"><input type="file" id="pbSampleFile" accept=".txt,.json,.html,text/*" multiple><span class="muted small">Add from exported chat files (text is appended)</span></div>
+          <p class="muted small">These conversations are private: they are only used when <i>you</i> chat with the bot. Anyone else could trick the bot into repeating whatever is in its instructions, so they are not sent for other people unless you tick the box below.</p>
+          <label>Public example lines (safe for anyone to see; used with everyone)<textarea name="public_samples" rows="5" dir="auto" placeholder="Lines in your style with nothing private in them, e.g.&#10;Sahand: آره بابا، حتماً 😄"></textarea></label>
+          <label class="check"><input type="checkbox" name="samples_public"> Also use my private conversations and my own chat with the bot for everyone (risky: they can leak)</label>
+          <p class="muted small">You can also chat with the bot yourself: open your chat under People and tick “This is me”. Everything you type to it is then used, word for word, as an example of how you write.</p>
+          <label>Notice sent at the start of every new chat<textarea name="notice" rows="2" dir="auto"></textarea></label>
+          <label>Message when a limit is reached<input name="limit_text" dir="auto"></label>
+          <div class="row">
+            <label style="flex:1">Messages per person per day<input name="daily_messages" type="number" min="0"></label>
+            <label style="flex:1">$ per person per day<input name="daily_cost" type="number" min="0" step="0.01"></label>
+            <label style="flex:1">$ per day for everyone<input name="total_cost" type="number" min="0" step="0.1"></label>
+          </div>
+          <p class="muted small">0 means no limit.</p>
+          <label class="check"><input type="checkbox" name="web_search"> Let it search the web</label>
+          <h4>Voice messages</h4>
+          <div class="row">
+            <label style="flex:1">Listen with<select name="voice_provider_id"></select></label>
+            <label style="flex:1">Model<input name="voice_model" dir="ltr" placeholder="gemini-2.5-flash / whisper-1 / whisper-large-v3"></label>
+          </div>
+          <p class="muted small">Gemini listens to the voice itself (best for Persian). OpenAI and Groq use Whisper. Anthropic and OpenRouter can't hear audio.</p>
+          <label>Reply when it can't listen<input name="voice_off_text" dir="auto"></label>
+          <div class="row">
+            <label style="flex:1">Speak with (sends a voice when someone asks)<select name="tts_provider_id"></select></label>
+            <label style="flex:1">Speech model<input name="tts_model" dir="ltr" placeholder="gpt-4o-mini-tts / gemini-2.5-flash-preview-tts"></label>
+            <label style="flex:1">Voice<input name="tts_voice" dir="ltr" placeholder="alloy / Puck"></label>
+          </div>
+          <p class="muted small">OpenAI sends the voice note directly; Gemini needs <code>ffmpeg</code> on the server (<code>sudo apt install ffmpeg</code>). Try a few voices: Persian quality differs.</p>
+          <h4>Stickers</h4>
+          <label class="check"><input type="checkbox" name="stickers"> Let it send stickers</label>
+          <p class="muted small" id="pbStickerInfo"></p>
+          <label>Extra sticker packs (names or t.me/addstickers links, comma separated)<input name="sticker_sets" dir="ltr" placeholder="https://t.me/addstickers/…"></label>
+          <div class="row"><button class="primary" type="submit">Save</button><span class="muted small" id="pbMsg"></span></div>
+        </form>
+      </div>
+      <div class="card">
+        <h3>People</h3>
+        <div id="pbUsers" class="mem-list"></div>
+      </div>
+    </div>
+
+    <div class="tab hidden" id="tab-github">
+      <div class="card form">
+        <h3>GitHub connection</h3>
+        <p id="ghStatus" class="small">…</p>
+        <p class="muted small">Create a <b>fine-grained personal access token</b> on GitHub (Settings → Developer settings → Fine-grained tokens). Under <i>Repository access</i> pick only the repositories sark may use, and give <b>Contents: Read and write</b> and <b>Pull requests: Read and write</b>. The token is stored encrypted on this server and never shown to the model.</p>
+        <form id="ghForm" class="row">
+          <input name="token" type="password" dir="ltr" autocomplete="off" placeholder="github_pat_…" style="flex:1">
+          <button class="primary" type="submit">Save token</button>
+          <button type="button" class="danger" id="btnGhRemove">Remove</button>
+        </form>
+        <p class="muted small" id="ghMsg"></p>
+        <p class="muted small">Then open a project and enter its repository. In each chat of that project the agent can clone the repo, edit it, and publish: as a pull request on its own branch (<code>sark/chat-N</code>), or pushed straight to the base branch — you choose per project. It never force-pushes and refuses to commit files that look like secrets.</p>
+      </div>
+    </div>
+
+    <div class="tab hidden" id="tab-pricing">
+      <p class="muted small">USD per 1M tokens. Models match by longest prefix (vendor prefixes like <code>anthropic/</code> are ignored). Context is used for auto-summarization. Prices change — check your provider.</p>
+      <table class="pricing"><thead><tr><th>Model prefix</th><th>Input $/M</th><th>Output $/M</th><th>Context</th><th></th></tr></thead><tbody id="pricingBody"></tbody></table>
+      <div class="row"><button id="pricingAdd">+ Row</button><button class="primary" id="pricingSave">Save pricing</button><span class="muted small" id="pricingMsg"></span></div>
+    </div>
+  </div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>
