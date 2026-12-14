@@ -261,8 +261,12 @@ func menuPort(cfg *config.Config) error {
 // accessLine says who can reach the panel and, when local only, how.
 func accessLine(cfg *config.Config) string {
 	if cfg.LocalOnly() {
-		return fmt.Sprintf("%slocal only%s %s(ssh -L %d:127.0.0.1:%d root@%s, then open http://127.0.0.1:%d)%s",
-			cYel, cReset, cDim, cfg.Port, cfg.Port, detectIP(), cfg.Port, cReset)
+		scheme := "http"
+		if cfg.TLSEnabled() {
+			scheme = "https"
+		}
+		return fmt.Sprintf("%slocal only%s %s(ssh -L %d:127.0.0.1:%d root@%s, then open %s://127.0.0.1:%d)%s",
+			cYel, cReset, cDim, cfg.Port, cfg.Port, detectIP(), scheme, cfg.Port, cReset)
 	}
 	return fmt.Sprintf("%spublic%s %s(listening on %s)%s", cRed, cReset, cDim, cfg.Bind, cReset)
 }

@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.1 — 2026-12-14
+
+### Changed
+- The panel listens on `0.0.0.0` (public) by default again, for new installs and for configs without an explicit bind. The installer no longer asks. Local only stays available: menu → "Panel access", `sark setup --bind 127.0.0.1` or `BIND=127.0.0.1` for the installer. Use HTTPS (menu 4) and a strong password.
+
+### Fixed
+- The menu's SSH-tunnel hint now says `https://` when HTTPS is on.
+
 ## v0.2.0 — 2026-12-14
 
 ### Moved

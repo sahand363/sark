@@ -2,7 +2,7 @@
 # Installer. Usage:
 #   bash <(curl -Ls https://raw.githubusercontent.com/sahand363/sark/main/install.sh)
 # Optional env: SARK_VERSION=v1.2.3 (pin a release; VERSION also works), PORT=8686, ADMIN_USER=admin,
-#   BIND=0.0.0.0 (make the panel reachable from the internet; default 127.0.0.1 = local only),
+#   BIND=127.0.0.1 (local only, reach it via SSH tunnel; default 0.0.0.0 = reachable from the internet),
 #   SARK_INSECURE=1 (install even when the release has no SHA256SUMS; not recommended)
 # Optional flag: --insecure (same as SARK_INSECURE=1)
 set -euo pipefail
@@ -145,11 +145,7 @@ if [ "$RECONF" -eq 1 ]; then
     fi
     break
   done
-  BIND_IN="${BIND:-}"
-  if [ -z "$BIND_IN" ]; then
-    tty_read PUB "Make the panel reachable directly from the internet (listen on 0.0.0.0)? Local only is safer (y/N)" "N"
-    case "$PUB" in [yY]*) BIND_IN="0.0.0.0" ;; *) BIND_IN="127.0.0.1" ;; esac
-  fi
+  BIND_IN="${BIND:-0.0.0.0}"
   printf '%s' "$PASS1" | "$BIN" setup --admin-user "$ADMIN" --port "$PORT_IN" --bind "$BIND_IN" --password-stdin >/dev/null \
     || die "setup failed"
   unset PASS1 PASS2
@@ -183,8 +179,8 @@ else
 fi
 P="$(grep -o '"port": *[0-9]*' "${CONF_DIR}/config.json" | grep -o '[0-9]*$' || true)"
 LISTEN="$(grep -o '"bind": *"[^"]*"' "${CONF_DIR}/config.json" | sed 's/.*"\([^"]*\)"$/\1/' || true)"
-case "${LISTEN:-127.0.0.1}" in
-  ""|127.*|::1|localhost)
+case "${LISTEN:-0.0.0.0}" in
+  127.*|::1|localhost)
     warn "The panel listens on 127.0.0.1 only (not reachable from the internet)."
     warn "From your computer run: ssh -L ${P}:127.0.0.1:${P} root@<this-server>  then open http://127.0.0.1:${P}"
     warn "Or put a reverse proxy (nginx/caddy) in front of it, or make it public: sudo ${APP_NAME} → 'Panel access'."

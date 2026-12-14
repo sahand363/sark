@@ -6,10 +6,10 @@ import (
 	"testing"
 )
 
-func TestBindDefaultsToLocalhost(t *testing.T) {
+func TestBindDefaultsToPublic(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("SARK_CONFIG_DIR", dir)
-	if c := Default(); c.Bind != "127.0.0.1" || !c.LocalOnly() {
+	if c := Default(); c.Bind != "0.0.0.0" || c.LocalOnly() {
 		t.Fatalf("default bind = %q", c.Bind)
 	}
 	// configs written by older versions have "bind": "" (meant all interfaces)
@@ -20,15 +20,15 @@ func TestBindDefaultsToLocalhost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Bind != "127.0.0.1" || !c.LocalOnly() {
-		t.Fatalf("empty bind should load as 127.0.0.1, got %q", c.Bind)
+	if c.Bind != "0.0.0.0" || c.LocalOnly() {
+		t.Fatalf("empty bind should load as 0.0.0.0, got %q", c.Bind)
 	}
-	// explicit opt-in is kept
-	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"port":8686,"bind":"0.0.0.0"}`), 0o600); err != nil {
+	// explicit local-only choice is kept
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"port":8686,"bind":"127.0.0.1"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if c, _ = Load(); c.Bind != "0.0.0.0" || c.LocalOnly() {
-		t.Fatalf("explicit 0.0.0.0 not kept: %q", c.Bind)
+	if c, _ = Load(); c.Bind != "127.0.0.1" || !c.LocalOnly() {
+		t.Fatalf("explicit 127.0.0.1 not kept: %q", c.Bind)
 	}
 }
 

@@ -59,13 +59,14 @@ func Load() (*Config, error) {
 		c.Port = 8686
 	}
 	if c.Bind == "" {
-		c.Bind = DefaultBind // older configs had "" (all interfaces); local-only is the safe default now
+		c.Bind = DefaultBind // older configs had "" (all interfaces)
 	}
 	return c, nil
 }
 
-// DefaultBind is the listen address unless the admin opts in to another one.
-const DefaultBind = "127.0.0.1"
+// DefaultBind is the listen address unless the admin picks another one
+// (127.0.0.1 = local only, via menu "Panel access" or --bind).
+const DefaultBind = "0.0.0.0"
 
 // ValidBind checks a listen address: an IP address, or "" for the default.
 func ValidBind(b string) error {

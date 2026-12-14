@@ -47,12 +47,12 @@ Pin a version: `VERSION=v0.1.0 bash <(curl -Ls …/install.sh)`.
 The installer refuses a release without `SHA256SUMS` (the download could not be verified). Override only if you trust it: `SARK_INSECURE=1 bash <(curl -Ls …/install.sh)` (or pass `--insecure`). `sark update` behaves the same way (`SARK_INSECURE=1 sark update`).
 
 ### Reaching the panel (since v0.2.0)
-The panel listens on **127.0.0.1 only** by default, so it is not reachable from the internet. Choose one:
+The panel listens on **0.0.0.0** (reachable from the internet) by default. **Use HTTPS** (menu → Issue SSL certificate) and a strong password. If you prefer it hidden, choose one:
 - **SSH tunnel** (simplest, nothing exposed): on your computer run `ssh -L 8686:127.0.0.1:8686 root@YOUR_SERVER` and open `http://127.0.0.1:8686` while the SSH session is open (use your port if you changed it).
 - **Reverse proxy** on the same server (nginx/Caddy with HTTPS) forwarding to `http://127.0.0.1:8686`.
-- **Public** (old behaviour): `sudo sark` → *Panel access* → `0.0.0.0`, or install with `BIND=0.0.0.0`, or `sudo sark setup --bind 0.0.0.0 && sudo systemctl restart sark`. Then use HTTPS (menu → Issue SSL certificate) and a strong password.
+- **Local only**: `sudo sark` → *Panel access* → `127.0.0.1`, or install with `BIND=127.0.0.1`, or `sudo sark setup --bind 127.0.0.1 && sudo systemctl restart sark`; then use the SSH tunnel or a reverse proxy above.
 
-Upgrading from an older version: configs without an explicit `"bind"` now listen on 127.0.0.1, so after updating, a panel you used to open at `http(s)://SERVER:PORT` is reachable only through a tunnel or proxy until you switch it to public as above.
+Note: v0.2.0 made local-only the default; v0.2.1 restores public as the default for configs without an explicit `"bind"`.
 
 ### The menu
 Run `sark` as root (or `sudo sark`). The header shows the panel URL, the command to open the menu, the admin username, the version, the service state and HTTPS status.
@@ -74,7 +74,7 @@ sark version
 
 ### Security notes
 - The panel has a single admin account (bcrypt password hash). Sessions use random tokens in an HttpOnly, SameSite=Strict cookie (Secure over HTTPS); state-changing API calls also require a custom header (CSRF protection). Repeated failed logins are rate-limited per IP. Changing the admin user or password from the menu signs out every session.
-- The panel listens on 127.0.0.1 by default (see *Reaching the panel*). If you make it public, **use HTTPS** (menu → Issue SSL certificate); over plain HTTP your password and API keys travel unencrypted.
+- The panel is public by default (see *Reaching the panel*). **Use HTTPS** (menu → Issue SSL certificate); over plain HTTP your password and API keys travel unencrypted. Switch to local only if you do not need direct access.
 - API keys and SSH passwords/keys are encrypted with AES-256-GCM. The key file `/etc/sark/secret.key` is created at install time; whoever can read it and the database can decrypt them. Back both up together.
 - The service runs as the unprivileged user `sark` with systemd hardening (`NoNewPrivileges`, `ProtectSystem=full`, `PrivateTmp`, …). Host file tools are confined to the **allowed directories** (symlinks are resolved). Shell commands run inside a **bubblewrap** sandbox when available: the whole filesystem is read-only except the allowed directories, and the config and data directories are hidden. If bubblewrap is missing or blocked (e.g. Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor), sark logs a warning, shows a red banner in the panel, and asks for approval of **every** shell command (even in autonomous mode or after “Approve all”), because an unsandboxed command could read the encryption key and the database. To accept the risk anyway, set `SARK_ALLOW_UNSANDBOXED=1` in the service environment.
 - The agent can only touch host paths the `sark` user may access. To let it work on a directory, add it in Settings and give the user access, e.g. `chown -R sark:sark /srv/myproject` or `setfacl -R -m u:sark:rwX /srv/myproject`.
@@ -131,7 +131,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/sahand363/sark/main/install.sh
 **SSL**: دامنه باید به IP سرور اشاره کند و پورت ۸۰ از اینترنت در دسترس باشد. اگر پورت ۸۰ اشغال باشد، منو برنامهٔ اشغال‌کننده را نشان می‌دهد، آن را حداکثر حدود ۶۰ ثانیه متوقف می‌کند و دوباره راه می‌اندازد. تمدید خودکار هر روز بررسی می‌شود.
 
 ### نکات امنیتی
-- از نسخهٔ v0.2.0 پنل به‌طور پیش‌فرض فقط روی 127.0.0.1 گوش می‌دهد و از اینترنت مستقیم باز نمی‌شود. برای باز کردنش روی کامپیوتر خودتان بزنید: `ssh -L 8686:127.0.0.1:8686 root@IP_SERVER` و بعد `http://127.0.0.1:8686` را باز کنید؛ یا یک reverse proxy (مثل nginx/Caddy با HTTPS) بگذارید؛ یا از منوی `sudo sark` گزینهٔ «Panel access» را روی `0.0.0.0` بگذارید (در این حالت حتماً **HTTPS** را فعال کنید).
+- پنل به‌طور پیش‌فرض روی `0.0.0.0` گوش می‌دهد و از اینترنت باز می‌شود؛ حتماً **HTTPS** را فعال کنید و رمز قوی بگذارید. اگر می‌خواهید فقط محلی باشد، از منوی `sudo sark` گزینهٔ «Panel access» را روی `127.0.0.1` بگذارید و با `ssh -L 8686:127.0.0.1:8686 root@IP_SERVER` وصل شوید.
 - اگر bubblewrap در دسترس نباشد (مثلاً در Ubuntu 24.04)، یک هشدار قرمز در پنل نشان داده می‌شود و هر فرمان شل نیاز به تأیید شما دارد.
 - نصب‌کننده بدون فایل SHA256SUMS نصب نمی‌کند (مگر با `SARK_INSECURE=1`).
 - کلیدهای API و رمزها/کلیدهای SSH با AES-256-GCM رمزنگاری می‌شوند. فایل کلید `/etc/sark/secret.key` هنگام نصب ساخته می‌شود؛ از آن همراه با دیتابیس نسخهٔ پشتیبان بگیرید.
