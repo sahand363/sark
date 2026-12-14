@@ -20,6 +20,7 @@ A self-hosted, minimal, coding-only AI agent with a web panel — a single stati
 - **Auto-summarization** of old context: off / light (85%) / medium (70%, default) / aggressive (55%) of the model’s context window.
 - **GitHub**: save a fine-grained token in Settings → GitHub, then give a project a repository. The agent clones it, edits it, and publishes either as a **pull request** on its own branch (`sark/chat-N`) or by **pushing straight to the base branch** — chosen per project. Never force-pushes; refuses to commit files that look like secrets; the token is passed to git through the environment and never written to disk or shown to the model.
 - **Web**: the agent reads pages with `web_fetch` (no JavaScript). Tick **Chromium browser** in Settings → General → Web access and sark installs a headless Chromium by itself (via a small root helper, `sark-browser.path`), adding `browser_open` for pages that need JavaScript.
+- **Interactive browser, server or your own Chrome** (v0.3.0): a persistent browser per chat driven with accessibility snapshots and element refs (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, …). It runs on the server's headless Chromium, or — through the **sark Chrome extension** — in Chrome on your own PC with your logins, in its own orange "sark" tab group (see *Your PC's Chrome* below).
 - **Exit proxy**: optionally browse through another server you own (e.g. in Iran) so country-restricted sites work — only listed sites or everything; sark gets no shell access there (see *Exit proxy* below).
 - **Memory**: sark keeps short notes about you across chats (your stack, conventions, how you like answers). See, edit, add or delete them in Settings → Memory, or turn memory off.
 - **Delete chats** from the sidebar (✕) or the chat header (🗑).
@@ -99,6 +100,26 @@ The agent can force a route per call with `via: "proxy"` or `via: "direct"`. Loc
 
 On the other server the proxy runs as `sark-proxy.service` with systemd hardening (DynamicUser, no capabilities, read-only system), accepts only the allowed sark IP (`--allow`), only ports 80/443, and refuses to reach that server itself or any private network. Remove it there with `sudo /usr/local/sbin/sark-proxy-uninstall` (or `proxy-install.sh --uninstall`). By hand: `sark proxy --listen :8443 --user sark --pass-file /path --allow 1.2.3.4` (see `sark proxy -h`).
 
+### Your PC's Chrome — the sark Chrome extension (since v0.3.0)
+The agent's browser tools keep one browser open per chat and work like Playwright MCP: `browser_navigate` opens a page, `browser_snapshot` returns its accessibility tree with refs (`- button "Sign in" [ref=e12]`), and `browser_click` / `browser_type` / `browser_select` / `browser_hover` / `browser_press` act on those refs; `browser_tabs`, `browser_wait` and `browser_screenshot` complete the set. The older one-shot tools (`browser_open`, `browser_act`, `browser_screenshot` with a `url`) still work.
+
+By default that browser is the server's headless Chromium. With the **sark Chrome extension** it can also be Chrome on your own computer:
+
+1. Settings → **Browser** → **Download the Chrome extension (.zip)** (also attached to each GitHub release), unzip it, open `chrome://extensions`, turn on **Developer mode**, **Load unpacked**, pick the `sark-chrome-extension` folder.
+2. Settings → Browser → **Pair a device** shows a one-time code (8 characters, 10 minutes). Click the sark icon in Chrome, enter the panel address, the code and a name for the PC.
+3. In a chat, pick your PC in the **Browser** chip above the messages, or just tell the agent "use my PC Chrome". The first time in each chat the PC asks you to allow it (a Chrome notification; can be turned off per device).
+
+What you get and what it cannot do:
+- It works only in tabs of its own orange **sark** tab group (or a tab you add with *Share this tab*), only on `http(s)` pages, never on sites in the **blocked sites** list (e-mail, account and bank/payment sites by default; edit it in Settings → Browser), never on `chrome://` pages, other extensions or local files. The list is enforced by the extension *and* the server.
+- The extension accepts only a short fixed list of DevTools commands and runs only its own page functions, so even a compromised server cannot read cookies, saved passwords or storage through it.
+- Stop at any time: **Stop** in the popup, the **Allow sark on this PC** switch, or closing Chrome's "started debugging this browser" bar. **Revoke** a PC in Settings → Browser and its token stops working immediately (tokens are 256-bit, stored hashed).
+- If the PC is offline the agent says so; it never silently falls back to the server browser.
+- Typing into a password field asks for approval in chat (on by default). Screenshots: off / when the agent asks / after every action. With a contributor/training model mode, screenshots and page text may be used for training — keep screenshots off or on request there.
+- Your PC's Chrome uses **your PC's own internet**; the exit proxy only applies to the server browser.
+- Works with a plain `http://` panel, but then the PC's token and page content travel unencrypted — use HTTPS (menu → SSL), a VPN or an SSH tunnel.
+
+Persian step-by-step guide: [`docs/chrome-extension-fa.md`](docs/chrome-extension-fa.md). Wire protocol (designed so a future folder helper can join as another device kind): [`docs/device-protocol.md`](docs/device-protocol.md).
+
 ### Messages while the agent works
 You can keep writing while a task runs (web panel or Telegram). The message is queued and the agent reads it right after its current step, before it calls the model again; it treats it as a correction (applied now), new work (done after the current task) or a quick question (answered briefly). **Interrupt step** in the panel (or `/interrupt` in Telegram) cancels only the step that is running, such as a long command, so the agent reads your message immediately and keeps going. API: `POST /api/chats/{id}/interrupt`.
 
@@ -107,7 +128,7 @@ MIT — see [LICENSE](LICENSE).
 
 ### Build from source
 ```bash
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X github.com/sahand363/sark/internal/app.Version=v0.2.0" -o sark .
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X github.com/sahand363/sark/internal/app.Version=v0.3.0" -o sark .
 ```
 Releases are built by `.github/workflows/release.yml` when a `v*` tag is pushed.
 
@@ -153,6 +174,17 @@ bash <(curl -Ls https://raw.githubusercontent.com/sahand363/sark/main/install.sh
 ۳. حالت **Only listed sites** (فقط سایت‌های فهرست؛ پیش‌فرض: `.ir`، `.ایران` و سایت‌های پرکاربرد ایرانی) یا **All browsing** (همهٔ مرور وب) را انتخاب و ذخیره کنید و **Test** را بزنید تا آی‌پی‌ای که سایت‌ها می‌بینند نمایش داده شود.
 
 حذف از سرور دوم: `sudo /usr/local/sbin/sark-proxy-uninstall`. راهنمای کامل فارسی: `docs/exit-proxy-fa.md`.
+
+### Chrome کامپیوتر خودتان — افزونهٔ sark (از نسخهٔ v0.3.0)
+ابزارهای مرورگر ایجنت حالا برای هر چت یک مرورگرِ باز نگه می‌دارند: `browser_navigate` صفحه را باز می‌کند، `browser_snapshot` ساختار صفحه را با شناسه‌هایی مثل `e12` برمی‌گرداند و `browser_click` / `browser_type` / `browser_select` روی همان شناسه‌ها کار می‌کنند.
+
+این مرورگر به‌طور پیش‌فرض Chromium سرور است. با **افزونهٔ Chrome برای sark** می‌تواند Chrome روی کامپیوتر خودتان باشد (با حساب‌ها و اینترنت خودتان، فقط در گروه تبِ نارنجی «sark» و فقط وقتی اجازه بدهید):
+
+۱. تنظیمات ← **Browser** ← **Download the Chrome extension**، فایل را Extract کنید، در `chrome://extensions` حالت **Developer mode** را روشن و با **Load unpacked** پوشهٔ `sark-chrome-extension` را انتخاب کنید.
+۲. تنظیمات ← Browser ← **Pair a device** یک کد یک‌بارمصرف ۱۰ دقیقه‌ای می‌دهد. روی آیکون sark در Chrome بزنید و آدرس پنل، کد و یک اسم برای کامپیوتر را وارد کنید.
+۳. در چت، از نشانک **Browser** کامپیوترتان را انتخاب کنید یا بنویسید «روی کروم پی‌سی‌م انجام بده».
+
+سایت‌های ممنوع (ایمیل، حساب‌ها، بانک و درگاه پرداخت به‌طور پیش‌فرض)، صفحه‌های `chrome://` و فایل‌های کامپیوتر همیشه بسته‌اند؛ افزونه کوکی و رمزهای ذخیره‌شده را نمی‌خواند. دکمهٔ **Stop** در افزونه یا **Revoke** در پنل فوراً دسترسی را قطع می‌کند. پروکسی خروجی فقط روی مرورگر سرور اثر دارد. با پنل `http://` هم کار می‌کند ولی بدون رمزنگاری؛ HTTPS بهتر است. راهنمای کامل فارسی: `docs/chrome-extension-fa.md`.
 
 ### نکات امنیتی
 - پنل به‌طور پیش‌فرض روی `0.0.0.0` گوش می‌دهد و از اینترنت باز می‌شود؛ حتماً **HTTPS** را فعال کنید و رمز قوی بگذارید. اگر می‌خواهید فقط محلی باشد، از منوی `sudo sark` گزینهٔ «Panel access» را روی `127.0.0.1` بگذارید و با `ssh -L 8686:127.0.0.1:8686 root@IP_SERVER` وصل شوید.

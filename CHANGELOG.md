@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.3.0 — 2026-12-14
+
+### Added
+- **Interactive browser with snapshots and refs** (Playwright-MCP style), one persistent session per chat: `browser_navigate` (URL, back, forward, reload), `browser_snapshot` (accessibility tree; actionable elements get stable refs like `e12`; password fields marked, their values never shown), `browser_click` (double/right click), `browser_type` (replace text, optional Enter), `browser_select`, `browser_hover`, `browser_press` (named keys, characters, modifiers), `browser_tabs` (list/new/close/select), `browser_wait` (time, text appears, text disappears), `browser_screenshot` without `url` (current tab). Every action returns the new snapshot. The server backend is a headless Chromium per chat (closed after 10 idle minutes; follows the exit-proxy rule). Old tools (`browser_open`, `browser_act`, `browser_screenshot` with `url`) are unchanged.
+- **Your PC's Chrome via the sark Chrome extension** (Manifest V3, `extension/`): pairs with the panel using a one-time code, keeps one WebSocket to the panel (reconnect with backoff; MV3 service worker kept alive by the socket on Chrome 116+, plus a 30 s alarm fallback), drives tabs through `chrome.debugger` only inside its own orange **sark** tab group (or a tab the user shares from the popup). Popup: panel address + code, connection status, device name, **Allow sark on this PC** switch, **Stop**, **Share this tab**, pending permission prompts, Reconnect, Unpair, plain-http warning. Permission prompt per chat as a Chrome notification (and in the popup). Badge shows ON while controlling. JavaScript dialogs are answered so pages don't hang (alerts accepted, confirm/prompt refused).
+- **Device relay** on the panel: `GET /api/devices/ws` (token or pairing code in the first frame; no panel login). Pairing codes: 8 characters, 10 minutes, single use, 5 wrong codes per IP → 15-minute lockout, 10 wrong codes overall → pairing paused 1 h and code rotated, constant-time compare. Per-device 256-bit tokens stored as SHA-256. Generic request/response/event protocol with capabilities, documented in `docs/device-protocol.md` so a future folder helper (`kind: node`) can register the same way (not built).
+- **Settings → Browser**: paired PCs (name, kind, version, online/last seen, enabled state), Rename, **Revoke** (token dies at once, extension forgets it), per-device "ask on the PC before first use in each chat", **Pair a device**, extension download; default browser (server / a PC / ask in each chat), screenshots (off / when the agent asks / after every action) with a warning for contributor/training model modes, "ask before typing into a password field" (approval in chat, default on), blocked-sites list for the PC (default: e-mail, Google/Microsoft account pages, PayPal, Iranian bank/payment gateways).
+- **Chat browser chip**: shows the chat's browser with an online dot and switches it; the agent can also switch with `browser_use` ("use my PC Chrome"). An offline PC gives a clear error, never a silent fallback to the server browser.
+- `sark extension-zip FILE`; the release workflow attaches `sark-chrome-extension-<tag>.zip` and runs `node --check` and the extension policy test.
+- Docs: `docs/chrome-extension-fa.md` (Persian guide), `docs/device-protocol.md`, README sections.
+
+### Security
+- PC safety is enforced twice, in the extension and on the server: only `http(s)` (no `chrome://`, extension pages, `file://`, `data:`, `javascript:`), the blocked-sites list (exact host or subdomain, checked before navigation, on every call and when a controlled tab's URL changes), only tabs in the sark group. The extension accepts only a fixed list of 25 DevTools methods (no cookies, storage, network or Runtime.evaluate from the server) and runs only its own copy of the page functions; Go tests keep the Go and JS lists identical.
+- The exit proxy applies only to the server browser; the PC uses its own network (documented).
+
+### Changed
+- `browser_screenshot`'s `url` is optional (without it: the current tab of the chat's browser).
+- Version v0.3.0.
+
 ## v0.2.2 — 2026-12-14
 
 ### Added

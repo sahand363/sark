@@ -455,3 +455,18 @@ h1.brand .logo { width: 40px; height: 40px; }
 
 /* exit proxy setup commands */
 .ep-cmd { flex: 1; min-width: 0; margin: 0; padding: 10px 12px; border-radius: 8px; background: var(--glass); border: 1px solid var(--border, rgba(127,127,127,.25)); white-space: pre-wrap; word-break: break-all; user-select: all; }
+
+/* browser: chat chip, Settings > Browser */
+.browser-chip { display: inline-flex; align-items: center; gap: 6px; padding: 0 4px 0 10px; border-radius: var(--pill); background: var(--glass); border: 1px solid var(--glass-border); }
+.browser-chip select { border: none; background: transparent; box-shadow: none; backdrop-filter: none; padding-left: 2px; max-width: 200px; }
+.bdot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: none; }
+.bdot.on { background: var(--ok); } .bdot.off { background: #9aa0a6; } .bdot.bad { background: var(--danger); }
+.dev-list { display: flex; flex-direction: column; gap: 8px; margin: 6px 0 10px; }
+.dev-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 12px; border-radius: 12px; background: var(--glass-soft); border: 1px solid var(--glass-border); }
+.dev-row .dev-name { font-weight: 600; }
+.dev-row .spacer { flex: 1; }
+a.button { display: inline-block; padding: 7px 16px; border-radius: var(--pill); border: 1px solid var(--glass-border); background: var(--glass); color: var(--fg); text-decoration: none; white-space: nowrap; }
+a.button:hover { background: var(--glass-strong); }
+.pair-box { padding: 10px 14px; border-radius: 12px; border: 1px dashed var(--accent); margin-top: 8px; }
+.pair-box .code { font-size: 20px; letter-spacing: 3px; font-family: ui-monospace, monospace; }
+.warn-text { color: var(--warn); }

@@ -281,6 +281,7 @@ async function openChat(id) {
   setRunning(data.running);
   updateBanner();
   if (data.running) connectStream();
+  refreshBrowserChip();
 }
 
 function renderChatHead() {
@@ -609,6 +610,7 @@ function handleEvent(e) {
     case "cost": S.priced = e.data.priced; if (S.chat) { S.chat.cost_cap = e.data.cap; S.chat.tokens_in = e.data.tokens_in; S.chat.tokens_out = e.data.tokens_out; } updateCost(e.data.total); break;
     case "state": setState(e.data); setRunning(e.data === "running"); S.running = e.data === "running"; if (S.running) workingLine(); else { workingLine(false); refreshChatExtras(); } break;
     case "plan": renderPlan(e.data); break;
+    case "browser": refreshBrowserChip(); break;
     case "title": if (S.chat) { S.chat.title = e.data; $("#chatTitle").value = e.data; const c = S.chats.find(x => x.id === S.chat.id); if (c) c.title = e.data; renderNav(); } break;
     case "notice": notice(e.data); break;
     case "model_switch": if (S.chat) { S.chat.provider_id = e.data.provider_id; S.chat.model = e.data.model; const c = S.chats.find(x => x.id === S.chat.id); if (c) { c.provider_id = e.data.provider_id; c.model = e.data.model; } renderChatHead(); } break;
@@ -780,7 +782,7 @@ async function openSettings() {
   $("#sandboxNote").textContent = S.me && S.me.sandbox
     ? "Sandbox: bubblewrap is active — shell commands can only write inside allowed directories."
     : "Sandbox: bubblewrap not available — " + (S.me && S.me.sandbox_warning || "") + " Install the 'bubblewrap' package (on Ubuntu 24.04 also allow unprivileged user namespaces for bwrap) to restore isolation.";
-  renderProviders(); renderServers(); renderPricing(); renderHostInfo(); renderGitHub(); renderMemories(); renderBrowser(); renderTelegram(); renderPersona(); renderExitProxy();
+  renderProviders(); renderServers(); renderPricing(); renderHostInfo(); renderGitHub(); renderMemories(); renderBrowser(); renderTelegram(); renderPersona(); renderExitProxy(); renderBrowserTab();
 }
 async function renderHostInfo() {
   const box = $("#hostInfo");
@@ -1606,3 +1608,135 @@ async function openPersonaUser(u) {
       h("div", { dir: "auto", text: m.content }),
       h("div", { class: "muted small", text: new Date(m.created * 1000).toLocaleString() + (m.tokens_in ? ` · ${fmtTok(m.tokens_in)} in` + (m.tokens_cached ? ` (${fmtTok(m.tokens_cached)} cached)` : "") + `, ${fmtTok(m.tokens_out)} out` : "") + (m.cost ? ` · $${m.cost.toFixed(4)}` : "") })))));
 }
+
+// ---------- browser: chat chip and Settings > Browser ----------
+function ago(ts) {
+  if (!ts) return "never";
+  const s = Math.max(0, Math.round(Date.now() / 1000 - ts));
+  if (s < 60) return "just now";
+  if (s < 3600) return Math.round(s / 60) + " min ago";
+  if (s < 86400) return Math.round(s / 3600) + " h ago";
+  return new Date(ts * 1000).toLocaleDateString();
+}
+function deviceState(d) {
+  let st = {};
+  try { st = typeof d.state === "string" ? JSON.parse(d.state) : (d.state || {}); } catch { /* ignore */ }
+  if (!d.online) return { cls: "off", text: "offline · last seen " + ago(d.last_seen) };
+  if (st.enabled === false) return { cls: "bad", text: "online, but switched off on the PC" };
+  return { cls: "on", text: "online" + (st.controlling ? " · controlling tabs" : "") };
+}
+async function refreshBrowserChip() {
+  const chip = $("#browserChip");
+  if (!S.chat) return show(chip, false);
+  const id = S.chat.id;
+  let b;
+  try { b = await api("GET", `/api/chats/${id}/browser`); } catch { return show(chip, false); }
+  if (!S.chat || S.chat.id !== id) return;
+  const devs = b.devices || [];
+  if (!b.server_available && !devs.length) return show(chip, false);
+  const sel = $("#chatBrowser");
+  const opts = [];
+  if (b.server_available || b.current === "server") opts.push(h("option", { value: "server", text: "Server" + (b.server_available ? "" : " (Chromium off)") }));
+  for (const d of devs) opts.push(h("option", { value: "device:" + d.id, text: d.name + (d.online ? " ●" : " (offline)") }));
+  if (b.current === "ask") opts.unshift(h("option", { value: "ask", text: "Not chosen — the agent asks" }));
+  sel.replaceChildren(...opts);
+  sel.value = b.current;
+  sel.title = b.chosen ? "Chosen for this chat" : "The default from Settings > Browser";
+  const dot = $("#browserDot");
+  const cur = devs.find(d => "device:" + d.id === b.current);
+  dot.className = "bdot " + (b.current === "server" ? (b.server_available ? "on" : "bad") : cur ? deviceState(cur).cls : "off");
+  dot.title = b.current === "server" ? "Server browser" : cur ? deviceState(cur).text : "";
+  show(chip, true);
+}
+$("#chatBrowser").addEventListener("change", async e => {
+  if (!S.chat) return;
+  try {
+    const b = await api("PUT", `/api/chats/${S.chat.id}/browser`, { browser: e.target.value });
+    if (e.target.value.startsWith("device:") && !b.online) notice("Your PC is offline right now: open Chrome there (with the sark extension) before the agent uses it.", true);
+  } catch (err) { notice("✗ " + err.message, true); }
+  refreshBrowserChip();
+});
+setInterval(() => { if (S.chat && !document.hidden && !$("#browserChip").classList.contains("hidden")) refreshBrowserChip(); }, 20000);
+
+let pairPoll = null, pairKnown = null;
+async function renderDevices() {
+  let r;
+  try { r = await api("GET", "/api/devices"); } catch (e) { $("#devMsg").textContent = e.message; return null; }
+  const list = $("#devList");
+  if (!r.devices.length) list.replaceChildren(h("p", { class: "muted small", text: "No PC paired yet." }));
+  else list.replaceChildren(...r.devices.map(d => {
+    const st = deviceState(d);
+    const ask = h("input", { type: "checkbox" }); ask.checked = d.ask_first;
+    ask.addEventListener("change", async () => { try { await api("PUT", "/api/devices/" + d.id, { ask_first: ask.checked }); } catch (e) { $("#devMsg").textContent = "✗ " + e.message; } });
+    return h("div", { class: "dev-row" },
+      h("span", { class: "bdot " + st.cls, title: st.text }),
+      h("span", { class: "dev-name", dir: "auto", text: d.name }),
+      h("span", { class: "muted small", text: (d.kind === "chrome" ? "Chrome" : d.kind) + (d.version ? " · v" + d.version : "") + " · " + st.text }),
+      h("span", { class: "spacer" }),
+      h("label", { class: "small", title: "The extension shows a notification on the PC the first time a chat wants to use it" }, ask, " Ask on the PC before first use in each chat"),
+      h("button", { type: "button", class: "ghost", onclick: async () => {
+        const n = prompt("Name for this PC", d.name); if (!n) return;
+        try { await api("PUT", "/api/devices/" + d.id, { name: n }); renderBrowserTab(); } catch (e) { $("#devMsg").textContent = "✗ " + e.message; }
+      } }, "Rename"),
+      h("button", { type: "button", class: "danger", onclick: async () => {
+        if (!confirm(`Revoke “${d.name}”? Its token stops working at once and the extension there forgets it.`)) return;
+        try { await api("DELETE", "/api/devices/" + d.id); renderBrowserTab(); } catch (e) { $("#devMsg").textContent = "✗ " + e.message; }
+      } }, "Revoke"));
+  }));
+  return r;
+}
+function showPair(code, expires) {
+  const box = $("#pairBox");
+  if (!code) { show(box, false); clearInterval(pairPoll); pairPoll = null; return; }
+  $("#pairCode").textContent = code.slice(0, 4) + "-" + code.slice(4);
+  $("#pairPanelUrl").textContent = location.origin;
+  $("#pairHttpWarn").textContent = location.protocol === "http:" && !/^(127\.0\.0\.1|localhost)$/.test(location.hostname)
+    ? "This panel is on plain http: pairing works, but the PC's token then travels unencrypted. Turn on HTTPS (sudo sark → SSL) or use a VPN/SSH tunnel if you can." : "";
+  const tick = () => {
+    const left = Math.round(expires - Date.now() / 1000);
+    $("#pairExp").textContent = left > 0 ? `(works once, ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")} left)` : "(expired — make a new one)";
+  };
+  tick();
+  show(box, true);
+  clearInterval(pairPoll);
+  pairPoll = setInterval(async () => {
+    tick();
+    if ($("#settings").classList.contains("hidden")) return;
+    const r = await renderDevices();
+    if (r && pairKnown !== null && r.devices.length > pairKnown) { showPair(""); $("#devMsg").textContent = "✓ Paired “" + r.devices[r.devices.length - 1].name + "”."; pairKnown = r.devices.length; renderBrowserPrefs(); }
+  }, 3000);
+}
+async function renderBrowserPrefs() {
+  let r, devs = [];
+  try { r = await api("GET", "/api/browser/prefs"); devs = (await api("GET", "/api/devices")).devices; } catch (e) { $("#bpMsg").textContent = e.message; return; }
+  S.defaultDeny = r.default_deny;
+  const f = $("#bpForm"), p = r.prefs;
+  f.default.replaceChildren(h("option", { value: "server", text: "Server (headless Chromium)" + (r.server_available ? "" : " — not installed") }),
+    ...devs.map(d => h("option", { value: "device:" + d.id, text: "My PC: " + d.name })),
+    h("option", { value: "ask", text: "Ask in each chat" }));
+  f.default.value = p.default;
+  f.screenshots.value = p.screenshots;
+  f.ask_password.checked = !!p.ask_password;
+  f.deny.value = (p.deny || []).join("\n");
+}
+async function renderBrowserTab() {
+  const r = await renderDevices();
+  if (r) { pairKnown = r.devices.length; showPair(r.pair_code, r.pair_expires); }
+  renderBrowserPrefs();
+}
+$("#btnPairDevice").addEventListener("click", async () => {
+  try { const r = await api("POST", "/api/devices/pair-code"); const d = await renderDevices(); pairKnown = d ? d.devices.length : 0; showPair(r.code, r.expires); $("#devMsg").textContent = ""; }
+  catch (e) { $("#devMsg").textContent = "✗ " + e.message; }
+});
+$("#btnPairCancel").addEventListener("click", async () => { await api("DELETE", "/api/devices/pair-code"); showPair(""); });
+$("#bpForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const f = e.target, msg = $("#bpMsg");
+  msg.textContent = "Saving…";
+  try {
+    await api("PUT", "/api/browser/prefs", { default: f.default.value, screenshots: f.screenshots.value, ask_password: f.ask_password.checked,
+      deny: f.deny.value.split(/[\s,]+/).map(x => x.trim()).filter(Boolean) });
+    msg.textContent = "Saved."; renderBrowserPrefs();
+  } catch (err) { msg.textContent = "✗ " + err.message; }
+});
+$("#btnBpResetDeny").addEventListener("click", () => { if (S.defaultDeny) $("#bpForm").deny.value = S.defaultDeny.join("\n"); });

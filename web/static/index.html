@@ -142,6 +142,10 @@
         <select id="chatModel" dir="ltr" title="Model"></select>
         <select id="chatProject" title="Project"></select>
         <button type="button" id="btnMakeDefault" title="Use this model for new chats">★ Make default</button>
+        <span id="browserChip" class="browser-chip hidden" title="Which browser the agent uses in this chat. You can also just tell it: “use my PC Chrome”.">
+          <span class="bdot" id="browserDot"></span><span class="muted small">Browser</span>
+          <select id="chatBrowser"></select>
+        </span>
       </div>
       <div id="messages" class="messages hide-steps"></div>
       <div id="planBox" class="plan hidden"></div>
@@ -185,6 +189,7 @@
         <button data-tab="servers">Servers</button>
         <button data-tab="memory">Memory</button>
         <button data-tab="github">GitHub</button>
+        <button data-tab="browser">Browser</button>
         <button data-tab="exitproxy">Exit proxy</button>
         <button data-tab="telegram">Telegram</button>
         <button data-tab="persona">Persona bot</button>
@@ -447,6 +452,53 @@
         <p class="muted small" id="ghMsg"></p>
         <p class="muted small">Then open a project and enter its repository. In each chat of that project the agent can clone the repo, edit it, and publish: as a pull request on its own branch (<code>sark/chat-N</code>), or pushed straight to the base branch — you choose per project. It never force-pushes and refuses to commit files that look like secrets.</p>
       </div>
+    </div>
+
+    <div class="tab hidden" id="tab-browser">
+      <div class="card form">
+        <h3>Your PCs (Chrome extension)</h3>
+        <p class="muted small">With the sark Chrome extension the agent can use Chrome on your own computer — with your logins and your own internet — in its own orange <b>sark</b> tab group, only when you allow it. The server's headless Chromium stays the default.</p>
+        <div id="devList" class="dev-list"></div>
+        <div class="row">
+          <button type="button" class="primary" id="btnPairDevice">Pair a device</button>
+          <a class="button" id="extDownload" href="/api/extension.zip" download>⬇ Download the Chrome extension (.zip)</a>
+          <span class="muted small" id="devMsg"></span>
+        </div>
+        <div id="pairBox" class="pair-box hidden">
+          <p>Pairing code: <b class="code" dir="ltr" id="pairCode"></b> <span class="muted small" id="pairExp"></span> <button type="button" class="ghost" id="btnPairCancel">Cancel</button></p>
+          <ol class="small">
+            <li>Unzip the extension, open <code>chrome://extensions</code>, turn on <b>Developer mode</b>, click <b>Load unpacked</b> and pick the <code>sark-chrome-extension</code> folder.</li>
+            <li>Click the sark icon in Chrome and enter the panel address <code dir="ltr" id="pairPanelUrl"></code>, this code and a name for the PC.</li>
+          </ol>
+          <p class="muted small" id="pairHttpWarn"></p>
+        </div>
+      </div>
+      <form id="bpForm" class="card form">
+        <h3>Browser rules</h3>
+        <div class="grid2">
+          <label>Default browser for new chats
+            <select name="default"></select>
+          </label>
+          <label>Screenshots sent to the model
+            <select name="screenshots">
+              <option value="off">Off (text snapshots only)</option>
+              <option value="on">When the agent asks</option>
+              <option value="always">After every browser action</option>
+            </select>
+          </label>
+        </div>
+        <p class="muted small warn-text" id="bpShotWarn">Screenshots and page text go to your model provider. With a contributor / training mode (for example muse-spark contributor) they may be used for training — on your PC that can include your own accounts. Prefer “Off” or “When the agent asks” there.</p>
+        <label class="check"><input type="checkbox" name="ask_password"> Ask me in chat before the agent types into a password field</label>
+        <label>Blocked sites on your PC (one per line; also blocks subdomains). The extension and the server both refuse them. chrome:// pages, other extensions and local files are always off limits.
+          <textarea name="deny" rows="8" dir="ltr"></textarea>
+        </label>
+        <div class="row">
+          <button class="primary" type="submit">Save</button>
+          <button type="button" class="ghost" id="btnBpResetDeny">Reset list</button>
+          <span class="muted small" id="bpMsg"></span>
+        </div>
+        <p class="muted small">The exit proxy (Settings &gt; Exit proxy) only applies to the server's browser. Your PC's Chrome always uses your PC's own internet connection.</p>
+      </form>
     </div>
 
     <div class="tab hidden" id="tab-exitproxy">
