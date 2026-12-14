@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.3.2 — 2026-12-15
+
+(v0.3.1 tag was used by mistake; this is the fix release.)
+
+### Fixed
+- Browser refs from an old page could still act after the page navigated (full Chrome/Chromium reuses element ids across documents; seen in CI as `stale ref worked after navigation`). Each ref now remembers the document it came from; after a navigation old refs fail with "element is gone, take a new browser_snapshot", and a new snapshot drops the old tab refs. The Chrome extension is unchanged (still 0.3.0).
+
 ## v0.3.0 — 2026-12-14
 
 ### Added
