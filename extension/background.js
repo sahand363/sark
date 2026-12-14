@@ -6,7 +6,7 @@
 // "sark" tab group, only http(s) pages, never a blocked site, and only the
 // DevTools methods in policy.js. docs/device-protocol.md has the format.
 "use strict";
-importScripts("policy.js", "page-fns.js", "snapshot.js");
+importScripts("policy.js", "page-fns.js");
 
 const VERSION = chrome.runtime.getManifest().version;
 const GROUP_TITLE = "sark";
@@ -325,60 +325,9 @@ async function handle(method, p) {
       if (r.exceptionDetails) throw fail("failed", "page script error: " + ((r.exceptionDetails.exception && r.exceptionDetails.exception.description) || r.exceptionDetails.text));
       return { value: r.result ? r.result.value : null };
     }
-    case "snapshot": {
-      const t = await controlledTab(p.tab);
-      const cur = SARK_POLICY.checkUrl(t.url || t.pendingUrl || "", c.deny);
-      if (cur) { await detach(t.id); throw fail("denied", "the tab is on a page sark may not use: " + cur); }
-      return snapshot(t.id, !!p.gzip);
-    }
     case "release": await detachAll(""); return {};
   }
   throw fail("unsupported", "unknown method " + method);
-}
-
-// ---------- compact snapshot ----------
-
-// snapshot reads the accessibility tree here and sends only what the
-// server's outline needs (snapshot.js), optionally gzipped. Shipping the raw
-// tree of a heavy page (many MB) over a slow link timed out.
-async function snapshot(tabId, gzip) {
-  const t0 = Date.now();
-  let page = { url: "", title: "", ready: "" };
-  try {
-    const r = await cmd(tabId, "Runtime.evaluate", { expression: "(" + self.SARK_PAGE_FNS.pageInfo + ").apply(null, [])", returnByValue: true });
-    if (r && r.result && r.result.value) page = r.result.value;
-  } catch (e) { /* the tree below still works */ }
-  const tree = await cmd(tabId, "Accessibility.getFullAXTree", {});
-  const t1 = Date.now();
-  const pw = [];
-  let doc = 0;
-  try {
-    const d = await cmd(tabId, "DOM.getDocument", { depth: 0 });
-    doc = d.root.backendNodeId || 0;
-    const q = await cmd(tabId, "DOM.querySelectorAll", { nodeId: d.root.nodeId, selector: "input[type=password]" });
-    for (const id of (q.nodeIds || []).slice(0, SARK_SNAPSHOT.MAX_PW)) {
-      try { const dn = await cmd(tabId, "DOM.describeNode", { nodeId: id }); pw.push(dn.node.backendNodeId); } catch (e) { /* gone */ }
-    }
-  } catch (e) { doc = 0; }
-  const ct = SARK_SNAPSHOT.compact(tree.nodes || [], pw, doc);
-  const json = JSON.stringify(ct);
-  const stats = { raw_nodes: ct.total, nodes: ct.nodes.length, cut: !!ct.cut, json_chars: json.length, ax_ms: t1 - t0 };
-  if (gzip && typeof CompressionStream === "function") {
-    const data = await gzipBase64(json);
-    stats.gzip_b64_chars = data.length;
-    stats.ms = Date.now() - t0;
-    return { page, enc: "gzip", data, stats };
-  }
-  stats.ms = Date.now() - t0;
-  return { page, tree: ct, stats };
-}
-
-async function gzipBase64(text) {
-  const stream = new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"));
-  const buf = new Uint8Array(await new Response(stream).arrayBuffer());
-  let bin = "";
-  for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
-  return btoa(bin);
 }
 
 // ---------- permission prompt ----------

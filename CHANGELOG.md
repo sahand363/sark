@@ -1,16 +1,5 @@
 # Changelog
 
-## v0.3.3 — 2026-12-15
-
-### Fixed
-- **PC Chrome: "the device did not answer in time" on real sites (e.g. digikala.com).** Chrome splits WebSocket messages above ~64 KB into several frames; the device relay read one frame per message, so every larger answer (a page's accessibility tree, most screenshots) arrived cut, was silently dropped as bad JSON, and the call waited until its timeout. The relay now joins frames and reads JSON messages back to back (32 MB cap per message). This alone fixes extension 0.3.0 too.
-- Pages that stay at `readyState=interactive` (ads, trackers, slow links) no longer hold every action for up to 30 s: sark proceeds 2 s after `interactive`, never waits past its cap, and the snapshot says when a page is still loading.
-
-### Changed
-- **Compact snapshots built next to the browser.** New extension method `snapshot` (extension **0.3.3**) reads the accessibility tree on the PC, keeps only what the outline needs, marks password fields locally (no per-field round trips), caps it in reading order (40 000 nodes / ~1.5 MB) and sends it gzip+base64. digikala.com product page: raw tree ~700 KB → ~25 KB on the wire; a synthetic 58 000-node shop page: ~21–26 MB → ~230 KB. The server's own Chromium uses the same compaction in Go (`compactAX`), so both backends render identical outlines; a test runs the Go and JS compaction on real Chromium trees and wants the same result.
-- Old extensions keep working through the raw DevTools path; the agent is told once to suggest updating the extension.
-- Per-call time limits for the PC (30 s; 45 s for snapshot, screenshot and navigation) with an error the model can act on (heavy page / slow link, don't retry blindly) instead of a generic timeout. The server Chromium accepts DevTools messages up to 256 MB (was 64 MB; a 5 000-card page broke the session).
-
 ## v0.3.2 — 2026-12-15
 
 (v0.3.1 tag was used by mistake; this is the fix release.)

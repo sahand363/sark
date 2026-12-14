@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "sark",
-  "version": "0.3.3",
+  "version": "0.3.0",
   "description": "Lets your own sark server use Chrome on this PC, only in its orange \"sark\" tab group and only when you allow it.",
   "minimum_chrome_version": "116",
   "background": { "service_worker": "background.js" },
