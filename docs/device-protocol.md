@@ -54,6 +54,11 @@ or SSH tunnel.
 
 Unknown fields are ignored on both sides.
 
+One message is one JSON object. A sender may split a message over several
+WebSocket frames (Chrome does this for anything above about 64 KB); the
+server joins continuation frames and reads JSON objects back to back, up to
+32 MB per message. A message that is not valid JSON closes the connection.
+
 ## Opening a connection
 
 ### Pairing (first time)
@@ -175,6 +180,7 @@ is allowed, independently of the server:
 | `tabs.select` | `{ "tab": "123" }` | `{}` |
 | `cdp` | `{ "tab": "123", "method": "DOM.focus", "params": {...} }` | the DevTools result |
 | `page.call` | `{ "tab": "123", "fn": "setValue", "object_id"?: "...", "args": [...] }` | `{ "value": any }` |
+| `snapshot` | `{ "tab": "123", "gzip"?: bool }` | `{ "page": {url, title, ready}, "enc": "gzip", "data": "<base64>" }` or `{ "page", "tree": {...} }` — since extension 0.3.3, see below |
 | `release` | `{}` | `{}` — detach from every tab |
 
 Allowed `cdp` methods: `Accessibility.enable`, `Accessibility.getFullAXTree`,
@@ -192,6 +198,29 @@ Page functions: `readyState`, `pageInfo` (url, title, readyState),
 `scrollBy`. Without `object_id` the extension evaluates
 `(<fn>).apply(null, <args as JSON>)`; with it, `Runtime.callFunctionOn` on
 that object (from `DOM.resolveNode`).
+
+### Compact snapshot (`snapshot`, extension 0.3.3+)
+
+`Accessibility.getFullAXTree` of a shop page is hundreds of KB to tens of
+MB. `snapshot` builds the tree next to the browser and returns only what the
+server's outline needs (`extension/snapshot.js`, the same rules as
+`compactAX` in `internal/browser/compact.go`; a Go test runs both on real
+pages and wants identical output):
+
+```json
+{ "v": 1, "total": 2046, "doc": 4, "pw": [812], "cut": false,
+  "nodes": [ { "i": "1", "r": "RootWebArea", "c": ["2", "3"], "b": 4 },
+             { "i": "2", "r": "link", "n": "Home", "p": { "url": "https://…", "focusable": "true" }, "b": 17 } ] }
+```
+
+`i` node id (the first node is the root), `r` role, `n` name, `v` value
+(never for password inputs), `p` only the properties the outline shows, `c`
+child ids, `b` backend DOM node id, `x` ignored. `pw` are password inputs
+(found locally with `DOM.querySelectorAll`), `doc` the document's backend id.
+Nodes are kept in reading order up to 40 000 nodes or ~1.5 MB (`cut`: true).
+With `"gzip": true` the JSON is gzip-compressed and base64-encoded in
+`data`. A device without the method answers `unsupported`; the server then
+uses the raw `cdp` calls and tells the model to suggest an update.
 
 ### Permission flow
 
