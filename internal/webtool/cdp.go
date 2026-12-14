@@ -180,9 +180,15 @@ func Session(ctx context.Context, rawURL, device string, actions []Action, shot 
 	defer os.RemoveAll(prof)
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
-	cmd := exec.Command(bin, "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--hide-scrollbars",
-		"--no-first-run", "--no-default-browser-check", "--mute-audio", "--user-data-dir="+prof,
-		"--remote-debugging-port=0", "--remote-allow-origins=*", fmt.Sprintf("--window-size=%d,%d", w, h), "--lang=en-US", "about:blank")
+	pargs, pclean, pcheck, err := browserProxy(ctx, u.String())
+	if err != nil {
+		return nil, err
+	}
+	defer pclean()
+	cargs := []string{"--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--hide-scrollbars",
+		"--no-first-run", "--no-default-browser-check", "--mute-audio", "--user-data-dir=" + prof,
+		"--remote-debugging-port=0", "--remote-allow-origins=*", fmt.Sprintf("--window-size=%d,%d", w, h), "--lang=en-US"}
+	cmd := exec.Command(bin, append(append(cargs, pargs...), "about:blank")...)
 	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + prof, "LANG=C.UTF-8"}
 	if v := os.Getenv("LD_LIBRARY_PATH"); v != "" {
 		cmd.Env = append(cmd.Env, "LD_LIBRARY_PATH="+v)
@@ -345,6 +351,9 @@ func Session(ctx context.Context, rawURL, device string, actions []Action, shot 
 		return nil
 	}
 	if err := navigate(u.String()); err != nil {
+		if perr := pcheck(); perr != nil {
+			return nil, perr
+		}
 		return nil, fmt.Errorf("open %s: %v", u, err)
 	}
 	res.Log = append(res.Log, "opened "+u.String())
@@ -379,6 +388,9 @@ func Session(ctx context.Context, rawURL, device string, actions []Action, shot 
 		res.Console = append(res.Console[:30], fmt.Sprintf("… %d more", len(res.Console)-30))
 	}
 	cmu.Unlock()
+	if perr := pcheck(); perr != nil {
+		return nil, perr
+	}
 	return res, nil
 }
 

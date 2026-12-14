@@ -101,6 +101,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if in.Pricing == nil {
 		in.Pricing = store.DefaultPricing()
 	}
+	// the exit proxy has its own endpoint; never let a stale copy overwrite it
+	if cur, err := s.st.GetSettings(); err == nil {
+		in.ExitProxy = cur.ExitProxy
+	}
 	if err := s.st.SaveSettings(in); err != nil {
 		httpError(w, 500, err.Error())
 		return

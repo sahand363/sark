@@ -14,6 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/sahand363/sark/internal/llm"
+	"github.com/sahand363/sark/internal/webtool"
 )
 
 // Store wraps the database.
@@ -183,7 +184,27 @@ type Settings struct {
 	MemoryEnabled      bool             `json:"memory_enabled"`     // agent may save/read memories
 	MemoryAuto         string           `json:"memory_auto"`        // "" (on) | "off": review each finished task for things to remember
 	BrowserEnabled     bool             `json:"browser_enabled"`    // browser_open tool (needs Chromium)
+	ExitProxy          ExitProxy        `json:"exit_proxy"`         // browse through another server (password kept encrypted in kv)
 	Pricing            map[string]Price `json:"pricing"`
+}
+
+// ExitProxy is the "browse through another server" setting. The password is
+// not here: it is stored encrypted under the kv key ExitProxyPassKey.
+type ExitProxy struct {
+	Host    string   `json:"host"`
+	Port    int      `json:"port"`
+	User    string   `json:"user"`
+	Mode    string   `json:"mode"`     // off | listed | all
+	Domains []string `json:"domains"`  // listed sites (a host matches an entry or its subdomains)
+	AllowIP string   `json:"allow_ip"` // this sark server's public IP for the proxy's allowlist ("" = detect)
+}
+
+// ExitProxyPassKey is the kv key of the encrypted exit-proxy password.
+const ExitProxyPassKey = "exit_proxy_pass"
+
+// DefaultExitProxy returns the defaults (off, port 8443, user sark).
+func DefaultExitProxy() ExitProxy {
+	return ExitProxy{Port: 8443, User: "sark", Mode: "off", Domains: webtool.DefaultProxyDomains()}
 }
 
 // DefaultPricing is a starting point; prices change, so it is editable.
@@ -227,6 +248,7 @@ func DefaultSettings() Settings {
 		MaxSteps:           100,
 		MaxOutputTokens:    8192,
 		MemoryEnabled:      true,
+		ExitProxy:          DefaultExitProxy(),
 		Pricing:            DefaultPricing(),
 	}
 }
@@ -265,6 +287,19 @@ func (s *Store) GetSettings() (Settings, error) {
 	}
 	if st.AllowedDirs == nil {
 		st.AllowedDirs = []string{}
+	}
+	ep, def := &st.ExitProxy, DefaultExitProxy()
+	if ep.Port == 0 {
+		ep.Port = def.Port
+	}
+	if ep.User == "" {
+		ep.User = def.User
+	}
+	if ep.Mode == "" {
+		ep.Mode = def.Mode
+	}
+	if ep.Domains == nil {
+		ep.Domains = def.Domains
 	}
 	return st, nil
 }

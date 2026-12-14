@@ -28,14 +28,16 @@ func Search(ctx context.Context, query string, n int) ([]SearchHit, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
+	rt := routeFrom(ctx)
+	client := httpClient(rt)
 	var lastErr error
 	for _, endpoint := range []string{"https://html.duckduckgo.com/html/", "https://lite.duckduckgo.com/lite/"} {
 		req, _ := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(url.Values{"q": {query}, "kl": {"wt-wt"}}.Encode()))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
-			lastErr = err
+			lastErr = proxyErr(rt, err)
 			continue
 		}
 		doc, err := html.Parse(resp.Body)

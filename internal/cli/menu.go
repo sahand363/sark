@@ -4,9 +4,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/sahand363/sark/internal/webtool"
-	"io"
 	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -17,31 +15,12 @@ import (
 	"github.com/sahand363/sark/internal/app"
 	"github.com/sahand363/sark/internal/certs"
 	"github.com/sahand363/sark/internal/config"
+	"github.com/sahand363/sark/internal/pubip"
 )
 
-var publicIP string
-
 func detectIP() string {
-	if publicIP != "" {
-		return publicIP
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
-	defer cancel()
-	for _, u := range []string{"https://api.ipify.org", "https://ifconfig.me/ip"} {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		if resp, err := http.DefaultClient.Do(req); err == nil {
-			b, _ := io.ReadAll(io.LimitReader(resp.Body, 64))
-			resp.Body.Close()
-			if ip := net.ParseIP(strings.TrimSpace(string(b))); ip != nil {
-				publicIP = ip.String()
-				return publicIP
-			}
-		}
-	}
-	if c, err := net.Dial("udp", "1.1.1.1:80"); err == nil {
-		publicIP = c.LocalAddr().(*net.UDPAddr).IP.String()
-		c.Close()
-		return publicIP
+	if ip := pubip.Detect(context.Background()); ip != "" {
+		return ip
 	}
 	return "SERVER_IP"
 }
@@ -152,6 +131,7 @@ func runMenu() int {
 		{"14", "Full access to this server (agent as root): on/off", menuThisServer},
 		{"15", "Uninstall", menuUninstall},
 		{"16", "Panel access: local only (SSH tunnel) or public", menuBind},
+		{"17", "Exit proxy: browse through another server", menuExitProxy},
 	}
 	if cfg, err := config.Load(); err == nil {
 		_ = installBrowserUnits(cfg) // older versions did not set this up

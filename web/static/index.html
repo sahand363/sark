@@ -185,6 +185,7 @@
         <button data-tab="servers">Servers</button>
         <button data-tab="memory">Memory</button>
         <button data-tab="github">GitHub</button>
+        <button data-tab="exitproxy">Exit proxy</button>
         <button data-tab="telegram">Telegram</button>
         <button data-tab="persona">Persona bot</button>
         <button data-tab="pricing">Pricing</button>
@@ -445,6 +446,49 @@
         </form>
         <p class="muted small" id="ghMsg"></p>
         <p class="muted small">Then open a project and enter its repository. In each chat of that project the agent can clone the repo, edit it, and publish: as a pull request on its own branch (<code>sark/chat-N</code>), or pushed straight to the base branch — you choose per project. It never force-pushes and refuses to commit files that look like secrets.</p>
+      </div>
+    </div>
+
+    <div class="tab hidden" id="tab-exitproxy">
+      <form id="epForm" class="card form">
+        <h3>Browse through another server</h3>
+        <p class="muted small">Let the agent's web tools (<code>web_fetch</code>, <code>web_search</code> and the Chromium browser) load pages from another server you own — in Iran, Germany or anywhere — so sites that only work from that country open normally. That server only runs a small password-protected web proxy (<code>sark proxy</code>); sark gets <b>no shell, SSH or file access</b> to it. Shell commands like <code>curl</code> are not affected.</p>
+        <div class="grid2">
+          <label>Other server's host or IP<input name="host" dir="ltr" placeholder="203.0.113.10" autocomplete="off"></label>
+          <label>Port<input name="port" type="number" min="1" max="65535" value="8443"></label>
+          <label>User<input name="user" dir="ltr" value="sark" autocomplete="off"></label>
+          <label>Password (generated; stored encrypted)
+            <span class="row nowrap"><input name="password" type="password" dir="ltr" autocomplete="new-password" style="flex:1"><button type="button" class="ghost" id="btnEpShow">Show</button><button type="button" class="ghost" id="btnEpNewPass">New</button></span>
+          </label>
+          <label>Allowed sark IP (empty = detect this server's public IP)<input name="allow_ip" dir="ltr" placeholder="auto" autocomplete="off"></label>
+          <label>Use it for
+            <select name="mode">
+              <option value="off">Off</option>
+              <option value="listed">Only listed sites</option>
+              <option value="all">All browsing</option>
+            </select>
+          </label>
+        </div>
+        <label>Listed sites (one per line; a site also covers its subdomains, <code>ir</code> means every .ir address)
+          <textarea name="domains" rows="7" dir="ltr"></textarea>
+        </label>
+        <div class="row">
+          <button class="primary" type="submit">Save</button>
+          <button type="button" class="ghost" id="btnEpResetDomains">Reset list</button>
+          <button type="button" id="btnEpSetup">Generate setup command</button>
+          <button type="button" id="btnEpTest">Test</button>
+          <span class="muted small" id="epMsg"></span>
+        </div>
+        <div id="epTest" class="small"></div>
+      </form>
+      <div class="card form hidden" id="epSetup">
+        <h3>Run this on the other server (as root)</h3>
+        <p class="muted small" id="epSetupNotes"></p>
+        <p class="small"><b>Recommended</b> — downloads everything from this sark panel (works where GitHub is filtered). The link works for 30 minutes.</p>
+        <div class="row nowrap"><pre class="ep-cmd" id="epPrimary" dir="ltr"></pre><button type="button" class="ghost" data-copy="epPrimary">Copy</button></div>
+        <p class="small"><b>Fallback</b> — downloads from GitHub.</p>
+        <div class="row nowrap"><pre class="ep-cmd" id="epFallback" dir="ltr"></pre><button type="button" class="ghost" data-copy="epFallback">Copy</button></div>
+        <p class="muted small">Then come back here, choose “Only listed sites” or “All browsing”, save and press <b>Test</b>: it shows the IP websites see. To remove the proxy from that server later run <code id="epUninstall" dir="ltr"></code> there.</p>
       </div>
     </div>
 

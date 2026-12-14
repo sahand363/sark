@@ -61,8 +61,12 @@ func ToolDefs(haveServers bool) []llm.ToolDef {
 	return defs
 }
 
+// viaProp is the per-call exit-proxy override, offered when one is set up.
+const viaProp = `"via":{"type":"string","enum":["auto","proxy","direct"],"description":"auto (default): follow the exit-proxy rule in Settings; proxy: load through the user's other server (its IP); direct: from this server"}`
+
 // WebToolDefs returns web_fetch, and browser_open when Chromium is enabled.
-func WebToolDefs(browser bool) []llm.ToolDef {
+// With proxy set, every web tool takes a "via" argument.
+func WebToolDefs(browser, proxy bool) []llm.ToolDef {
 	defs := []llm.ToolDef{
 		{Name: "web_search", Description: "Search the web (DuckDuckGo) and get the top results with titles, links and snippets. Use it to find documentation, error messages, library versions and examples; then read a result with web_fetch.",
 			Schema: schema(`{"type":"object","properties":{"query":{"type":"string"},"max_results":{"type":"integer","description":"Default 8, max 20"}},"required":["query"]}`)},
@@ -77,7 +81,33 @@ func WebToolDefs(browser bool) []llm.ToolDef {
 			llm.ToolDef{Name: "browser_screenshot", Description: "Take a screenshot of a URL in headless Chromium at phone (390x844), tablet (820x1180) or desktop (1366x900) size and look at it. Use it to check how a web page or app you built really looks: layout, overflow, spacing, mobile responsiveness. Check each important page at phone and desktop size. Only works with models that can see images; if you cannot see the image, say so and stop using this tool.",
 				Schema: schema(`{"type":"object","properties":{"url":{"type":"string","description":"http(s):// or file:// URL"},"device":{"type":"string","enum":["phone","tablet","desktop"]},"height":{"type":"integer","description":"Capture height in px to see more of a long page (300-4000)"},"wait_ms":{"type":"integer","description":"How long to let the page run scripts (default 2500)"}},"required":["url"]}`)})
 	}
+	if proxy {
+		for i := range defs {
+			defs[i].Schema = withVia(defs[i].Schema)
+			defs[i].Description += " Through the exit proxy when the rule says so; set via to force proxy or direct."
+		}
+	}
 	return defs
+}
+
+// withVia adds the via property to a tool's JSON schema.
+func withVia(raw json.RawMessage) json.RawMessage {
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return raw
+	}
+	props, _ := m["properties"].(map[string]any)
+	if props == nil {
+		return raw
+	}
+	var v map[string]any
+	_ = json.Unmarshal([]byte("{"+viaProp+"}"), &v)
+	props["via"] = v["via"]
+	b, err := json.Marshal(m)
+	if err != nil {
+		return raw
+	}
+	return b
 }
 
 // MemoryToolDefs returns the memory tools.

@@ -46,6 +46,8 @@ func Main(args []string) int {
 		err = cmdRenewCert(args[1:])
 	case "update":
 		err = cmdUpdate(args[1:])
+	case "proxy":
+		err = cmdProxy(args[1:])
 	case "browser-job":
 		err = webtool.RunJob(func(f string, a ...any) { infof(f, a...) })
 	case "post-update":
@@ -81,6 +83,7 @@ Usage:
   %[1]s issue-cert      obtain a Let's Encrypt certificate
   %[1]s renew-cert      renew the certificate (--if-needed for timers)
   %[1]s update          update to the latest GitHub release
+  %[1]s proxy           run an exit proxy on another server (see --help)
   %[1]s version         print version
 `, n, app.Version)
 }

@@ -43,7 +43,8 @@ type Server struct {
 	tg  *tg.Bot
 	pb  *pbot.Bot
 
-	lim *limiter
+	lim   *limiter
+	setup setupState // exit-proxy setup download token
 
 	certMu  sync.Mutex
 	cert    *tls.Certificate
@@ -213,6 +214,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/info", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"name": app.Name, "version": app.Version})
 	})
+	mux.HandleFunc("GET /proxy-setup/{token}/{file}", s.serveProxySetup) // token is the permission, no login
 	mux.HandleFunc("POST /api/login", s.handleLogin)
 	mux.HandleFunc("POST /api/logout", s.handleLogout)
 
@@ -267,6 +269,10 @@ func (s *Server) routes() http.Handler {
 	api.HandleFunc("GET /api/browser", s.browserStatus)
 	api.HandleFunc("POST /api/browser", s.browserAction)
 	api.HandleFunc("PUT /api/github", s.putGitHubToken)
+	api.HandleFunc("GET /api/exit-proxy", s.getExitProxy)
+	api.HandleFunc("PUT /api/exit-proxy", s.putExitProxy)
+	api.HandleFunc("POST /api/exit-proxy/setup", s.setupExitProxy)
+	api.HandleFunc("POST /api/exit-proxy/test", s.testExitProxy)
 	api.HandleFunc("GET /api/telegram", s.telegramStatus)
 	api.HandleFunc("PUT /api/telegram", s.putTelegram)
 	api.HandleFunc("POST /api/telegram/unpair", s.unpairTelegram)

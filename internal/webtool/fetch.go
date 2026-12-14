@@ -35,9 +35,12 @@ type FetchResult struct {
 }
 
 // Fetch downloads a URL. HTML is turned into readable text with links;
-// text/JSON is returned as is; binary content is refused.
+// text/JSON is returned as is; binary content is refused. It follows the
+// exit-proxy route attached to ctx with WithRoute (direct without one).
 func Fetch(ctx context.Context, rawURL string, raw bool) (*FetchResult, error) {
-	return fetch(ctx, &http.Client{}, rawURL, raw)
+	r := routeFrom(ctx)
+	res, err := fetch(ctx, httpClient(r), rawURL, raw)
+	return res, proxyErr(r, err)
 }
 
 // FetchPublic is Fetch for untrusted callers: it refuses to connect to

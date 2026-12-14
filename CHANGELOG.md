@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.2.2 — 2026-12-14
+
+### Added
+- **Exit proxy — browse through another server.** The agent's web tools (`web_fetch`, `web_search`, `browser_open`, `browser_act`, `browser_screenshot`) can load pages from another server you own (Iran, Germany, anywhere), so sites that only work from that country open normally. sark gets no shell, SSH or file access to that server: it only runs a password-protected web proxy.
+  - `sark proxy` (same binary): HTTP forward proxy with CONNECT (HTTPS) and plain HTTP forwarding; Basic proxy authentication (constant-time compare; 10 wrong passwords lock a client IP out for 15 minutes); optional client allowlist (`--allow`, others are dropped without a reply); destination guard on the IP actually dialed (no DNS rebinding): loopback, RFC 1918, CGNAT, link-local, multicast, unspecified, reserved/documentation ranges, IPv6 ULA/link-local/site-local, NAT64/IPv4-mapped forms of those, and this machine's own interface addresses are refused (`--deny` adds more, e.g. a NAT public IP); destination ports 80 and 443 only (`--ports` adds more); connection cap, timeouts, idle-tunnel timeout; logs host names only on refusals (`--verbose` logs each tunnel's host, never URLs). Password via `--pass-file`, `SARK_PROXY_PASS` or `--pass`.
+  - `proxy-install.sh` (repo root) for the other server: installs only the binary as `/usr/local/bin/sark-proxy` (checksum-verified), a hardened `sark-proxy.service` (DynamicUser, NoNewPrivileges, ProtectSystem=strict, ProtectHome, PrivateTmp, empty CapabilityBoundingSet, RestrictAddressFamilies, seccomp filter, …), the password in `/etc/sark-proxy/env` (0600), a ufw rule when ufw is active, and `/usr/local/sbin/sark-proxy-uninstall`. Idempotent; `--uninstall`.
+  - **Self-served installer** for networks where GitHub is filtered: the panel serves a filled-in installer and its own binary at `/proxy-setup/<token>/install.sh` and `/proxy-setup/<token>/sark-linux-<arch>`. The token is random, single-purpose, replaced by each new command, valid for 30 minutes and 5 downloads per file; no login is needed for that path only; wrong tokens count as failed logins. The script embeds the binary's SHA-256 and verifies it. Other architectures fall back to GitHub.
+  - **Settings → Exit proxy** ("Browse through another server"): host, port (8443), user (sark), auto-generated password (stored encrypted), allowed sark IP (auto-detected), mode *Off / Only listed sites / All browsing*, an editable site list (default: `.ir`, `.ایران` and popular Iranian sites), **Generate setup command** (panel command + GitHub fallback) and **Test** (shows the exit IP seen by api.ipify.org / ifconfig.co next to this server's own IP). Also in the menu: `sudo sark` → 17.
+  - Routing: Go HTTP tools use a per-request proxy rule (also after redirects). Chromium is pointed at a short-lived local forwarder on 127.0.0.1 that adds the proxy credentials and applies the same rule per host (chrome-headless-shell ignores PAC files, so the rule lives in the forwarder). Local and private addresses always go direct. When the rule says "proxy" and the proxy is unreachable or refuses the password, the tool returns a clear error and never silently goes direct.
+  - Web tools take an optional `via: "auto" | "proxy" | "direct"` argument when an exit proxy is on, and the system prompt says so in one line.
+
+### Changed
+- Direct web traffic from `web_fetch`/`web_search` keeps honouring `HTTP(S)_PROXY` from the environment, as before.
+
 ## v0.2.1 — 2026-12-14
 
 ### Changed

@@ -780,7 +780,7 @@ async function openSettings() {
   $("#sandboxNote").textContent = S.me && S.me.sandbox
     ? "Sandbox: bubblewrap is active — shell commands can only write inside allowed directories."
     : "Sandbox: bubblewrap not available — " + (S.me && S.me.sandbox_warning || "") + " Install the 'bubblewrap' package (on Ubuntu 24.04 also allow unprivileged user namespaces for bwrap) to restore isolation.";
-  renderProviders(); renderServers(); renderPricing(); renderHostInfo(); renderGitHub(); renderMemories(); renderBrowser(); renderTelegram(); renderPersona();
+  renderProviders(); renderServers(); renderPricing(); renderHostInfo(); renderGitHub(); renderMemories(); renderBrowser(); renderTelegram(); renderPersona(); renderExitProxy();
 }
 async function renderHostInfo() {
   const box = $("#hostInfo");
@@ -1127,6 +1127,78 @@ $("#btnGhRemove").addEventListener("click", async () => {
   if (!confirm("Remove the GitHub token? Projects stay, but the agent can no longer push.")) return;
   await api("PUT", "/api/github", { token: "" });
   $("#ghMsg").textContent = "Removed."; renderGitHub(false);
+});
+
+// ---------- exit proxy (browse through another server) ----------
+function epFill(v) {
+  const f = $("#epForm");
+  f.host.value = v.host || ""; f.port.value = v.port || 8443; f.user.value = v.user || "sark";
+  f.password.value = v.password || ""; f.allow_ip.value = v.allow_ip || ""; f.mode.value = v.mode || "off";
+  f.domains.value = (v.domains || []).join("\n");
+}
+async function renderExitProxy() {
+  try { epFill(await api("GET", "/api/exit-proxy")); } catch (e) { $("#epMsg").textContent = e.message; }
+}
+function epBody(extra = {}) {
+  const f = $("#epForm");
+  return { host: f.host.value.trim(), port: parseInt(f.port.value, 10) || 8443, user: f.user.value.trim(), mode: f.mode.value,
+    allow_ip: f.allow_ip.value.trim(), password: f.password.value.trim(),
+    domains: f.domains.value.split(/[\s,]+/).map(x => x.trim()).filter(Boolean), ...extra };
+}
+async function epSave(extra) {
+  const v = await api("PUT", "/api/exit-proxy", epBody(extra));
+  epFill(v);
+  return v;
+}
+$("#epForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const msg = $("#epMsg");
+  msg.textContent = "Saving…";
+  try { await epSave(); msg.textContent = "Saved."; } catch (err) { msg.textContent = "✗ " + err.message; }
+});
+$("#btnEpShow").addEventListener("click", e => {
+  const inp = $("#epForm").password, show = inp.type === "password";
+  inp.type = show ? "text" : "password"; e.target.textContent = show ? "Hide" : "Show";
+});
+$("#btnEpNewPass").addEventListener("click", async () => {
+  if (!confirm("Make a new password? The proxy on the other server must then be set up again with the new command.")) return;
+  try { await epSave({ password: "", new_password: true }); $("#epMsg").textContent = "New password saved. Generate the setup command again."; } catch (err) { $("#epMsg").textContent = "✗ " + err.message; }
+});
+$("#btnEpResetDomains").addEventListener("click", async () => {
+  try { await epSave({ reset_domains: true }); $("#epMsg").textContent = "List reset to the defaults."; } catch (err) { $("#epMsg").textContent = "✗ " + err.message; }
+});
+$("#btnEpSetup").addEventListener("click", async () => {
+  const msg = $("#epMsg");
+  msg.textContent = "Preparing…";
+  try {
+    await epSave();
+    const r = await api("POST", "/api/exit-proxy/setup", {});
+    $("#epPrimary").textContent = r.primary;
+    $("#epFallback").textContent = r.fallback;
+    $("#epUninstall").textContent = r.uninstall;
+    const notes = [...(r.notes || [])];
+    if (r.allow_ip) notes.unshift("Only " + r.allow_ip + " (this sark server) will be allowed to use the proxy.");
+    if (r.bin_arch) notes.push("The panel serves the " + r.bin_arch + " binary; other architectures are downloaded from GitHub.");
+    $("#epSetupNotes").textContent = notes.join(" ");
+    show($("#epSetup"), true);
+    msg.textContent = "Setup command ready (valid until " + new Date(r.expires_at * 1000).toLocaleTimeString() + ").";
+  } catch (err) { msg.textContent = "✗ " + err.message; }
+});
+$$("#epSetup [data-copy]").forEach(b => b.addEventListener("click", async () => {
+  const t = $("#" + b.dataset.copy).textContent;
+  try { await navigator.clipboard.writeText(t); b.textContent = "Copied"; setTimeout(() => b.textContent = "Copy", 1500); }
+  catch { const r = document.createRange(); r.selectNodeContents($("#" + b.dataset.copy)); getSelection().removeAllRanges(); getSelection().addRange(r); }
+}));
+$("#btnEpTest").addEventListener("click", async () => {
+  const out = $("#epTest");
+  out.textContent = "Testing through the proxy…";
+  try {
+    await epSave();
+    const r = await api("POST", "/api/exit-proxy/test", {});
+    if (!r.ok) { out.textContent = "✗ " + r.error; return; }
+    out.textContent = "✓ Websites see the IP " + r.ip + (r.direct_ip ? " (this sark server is " + r.direct_ip + ")" : "") +
+      (r.same ? " — that is the same IP, so the traffic is NOT going through the other server." : ".");
+  } catch (err) { out.textContent = "✗ " + err.message; }
 });
 
 // ---------- memory ----------

@@ -20,6 +20,7 @@ A self-hosted, minimal, coding-only AI agent with a web panel — a single stati
 - **Auto-summarization** of old context: off / light (85%) / medium (70%, default) / aggressive (55%) of the model’s context window.
 - **GitHub**: save a fine-grained token in Settings → GitHub, then give a project a repository. The agent clones it, edits it, and publishes either as a **pull request** on its own branch (`sark/chat-N`) or by **pushing straight to the base branch** — chosen per project. Never force-pushes; refuses to commit files that look like secrets; the token is passed to git through the environment and never written to disk or shown to the model.
 - **Web**: the agent reads pages with `web_fetch` (no JavaScript). Tick **Chromium browser** in Settings → General → Web access and sark installs a headless Chromium by itself (via a small root helper, `sark-browser.path`), adding `browser_open` for pages that need JavaScript.
+- **Exit proxy**: optionally browse through another server you own (e.g. in Iran) so country-restricted sites work — only listed sites or everything; sark gets no shell access there (see *Exit proxy* below).
 - **Memory**: sark keeps short notes about you across chats (your stack, conventions, how you like answers). See, edit, add or delete them in Settings → Memory, or turn memory off.
 - **Delete chats** from the sidebar (✕) or the chat header (🗑).
 - **Project files**: each project has a Files tab (VS Code-style tree + editor, Ctrl+S to save). Edits you save are sent to the agent as a diff with your next message in that project, and saving refuses to overwrite a file the agent changed meanwhile.
@@ -69,6 +70,7 @@ sark setup           # first-time setup (installer uses this)
 sark issue-cert --domain example.com --email you@example.com
 sark renew-cert [--if-needed]
 sark update [--force]
+sark proxy --listen :8443 --user sark --pass-file F [--allow IP,CIDR] [--ports 8080] [--deny IP]   # exit proxy, on another server
 sark version
 ```
 
@@ -83,6 +85,19 @@ sark version
 - “Safe commands” are a strict allow-list: the command is parsed like the shell would, every part of a pipeline must be a known read-only program, and programs with dangerous flags only pass with harmless flag shapes (e.g. `go vet ./...` yes, `go vet -vettool=…`, `go list -toolexec …`, `go env -w`, `sort -o`, `git diff --output`, `git -c …`, `git branch -D`, `find -exec` no). No redirections except to `/dev/null`, no `$`/backticks, no `VAR=…` prefixes, no programs given by path. Everything else asks you first in that mode. In that mode, writing git/go config files (`.git/`, `.gitconfig`, `.config/`) also asks first.
 - Telegram pairing codes expire after 10 minutes; 5 wrong codes lock that Telegram account out for 15 minutes, and 10 wrong codes from anyone pause all pairing for an hour and replace the code. `/auto` (approvals off) asks for `/auto confirm` within 2 minutes and only works from the paired chat.
 - Persona bot: the conversations you paste are private and only used when *you* chat with the bot. Other people only get the *public example lines* unless you tick the opt-in box (anyone could trick the bot into repeating its instructions).
+
+### Exit proxy — browse through another server (since v0.2.2)
+Some sites only work from a certain country (many Iranian sites refuse foreign IPs). If you have a server there (or anywhere else), sark's web tools can load pages through it — `web_fetch`, `web_search` and the Chromium tools. The other server only runs `sark proxy`, a small password-protected web proxy; **sark gets no shell, SSH or file access to it.**
+
+1. Settings → **Exit proxy**: enter the other server's IP. Port (8443), user (sark) and a password are filled in for you.
+2. Press **Generate setup command** and run one of the two commands on the other server as root:
+   - *Recommended*: `curl -fsSL http://YOUR_PANEL:PORT/proxy-setup/<token>/install.sh | sudo bash` — everything (installer and binary, checksum-verified) comes from your own sark panel, so it works where GitHub is filtered. Valid for 30 minutes. The panel must be reachable from that server (public listen address); prefer HTTPS, because the script contains the proxy password.
+   - *Fallback*: `curl -fsSL https://raw.githubusercontent.com/sahand363/sark/main/proxy-install.sh | sudo bash -s -- --port 8443 --user sark --pass '…' --allow SARK_SERVER_IP`
+3. Choose **Only listed sites** (default list: `.ir`, `.ایران`, digikala.com, divar.ir, snapp.ir, aparat.com, …; editable) or **All browsing**, save, and press **Test**: it shows the IP websites now see.
+
+The agent can force a route per call with `via: "proxy"` or `via: "direct"`. Local and private addresses always go direct. If the proxy is down, tools that need it fail with a clear error instead of going direct. Shell commands (`curl` etc.) are not affected.
+
+On the other server the proxy runs as `sark-proxy.service` with systemd hardening (DynamicUser, no capabilities, read-only system), accepts only the allowed sark IP (`--allow`), only ports 80/443, and refuses to reach that server itself or any private network. Remove it there with `sudo /usr/local/sbin/sark-proxy-uninstall` (or `proxy-install.sh --uninstall`). By hand: `sark proxy --listen :8443 --user sark --pass-file /path --allow 1.2.3.4` (see `sark proxy -h`).
 
 ### Messages while the agent works
 You can keep writing while a task runs (web panel or Telegram). The message is queued and the agent reads it right after its current step, before it calls the model again; it treats it as a correction (applied now), new work (done after the current task) or a quick question (answered briefly). **Interrupt step** in the panel (or `/interrupt` in Telegram) cancels only the step that is running, such as a long command, so the agent reads your message immediately and keeps going. API: `POST /api/chats/{id}/interrupt`.
@@ -129,6 +144,15 @@ bash <(curl -Ls https://raw.githubusercontent.com/sahand363/sark/main/install.sh
 گزینه‌ها: تغییر نام کاربری و رمز مدیر، تغییر پورت، دریافت گواهی SSL از Let’s Encrypt، تمدید SSL، غیرفعال کردن HTTPS، به‌روزرسانی به آخرین نسخه، ری‌استارت / توقف / شروع سرویس، مشاهدهٔ لاگ‌ها، وضعیت سرویس، و حذف کامل (با امکان حذف داده‌ها و کاربر سیستمی).
 
 **SSL**: دامنه باید به IP سرور اشاره کند و پورت ۸۰ از اینترنت در دسترس باشد. اگر پورت ۸۰ اشغال باشد، منو برنامهٔ اشغال‌کننده را نشان می‌دهد، آن را حداکثر حدود ۶۰ ثانیه متوقف می‌کند و دوباره راه می‌اندازد. تمدید خودکار هر روز بررسی می‌شود.
+
+### پروکسی خروجی — مرور وب از طریق یک سرور دیگر (از نسخهٔ v0.2.2)
+بعضی سایت‌ها فقط از داخل یک کشور خاص باز می‌شوند (مثلاً خیلی از سایت‌های ایرانی IP خارجی را رد می‌کنند). اگر در آن کشور (یا هر جای دیگر) سروری دارید، ابزارهای وب sark (`web_fetch`، `web_search` و مرورگر Chromium) می‌توانند صفحه‌ها را از طریق آن سرور باز کنند. روی آن سرور فقط یک پروکسی وبِ رمزدار (`sark proxy`) اجرا می‌شود و **sark هیچ دسترسی شل، SSH یا فایل به آن ندارد.**
+
+۱. تنظیمات ← **Exit proxy**: آی‌پی سرور دوم را وارد کنید (پورت ۸۴۴۳، کاربر sark و رمز خودکار پر می‌شوند).
+۲. دکمهٔ **Generate setup command** را بزنید و یکی از دو فرمان را روی سرور دوم با دسترسی root اجرا کنید. فرمان اول همه‌چیز را از خود پنل sark دانلود می‌کند (وقتی گیت‌هاب فیلتر است) و ۳۰ دقیقه اعتبار دارد؛ فرمان دوم از گیت‌هاب.
+۳. حالت **Only listed sites** (فقط سایت‌های فهرست؛ پیش‌فرض: `.ir`، `.ایران` و سایت‌های پرکاربرد ایرانی) یا **All browsing** (همهٔ مرور وب) را انتخاب و ذخیره کنید و **Test** را بزنید تا آی‌پی‌ای که سایت‌ها می‌بینند نمایش داده شود.
+
+حذف از سرور دوم: `sudo /usr/local/sbin/sark-proxy-uninstall`. راهنمای کامل فارسی: `docs/exit-proxy-fa.md`.
 
 ### نکات امنیتی
 - پنل به‌طور پیش‌فرض روی `0.0.0.0` گوش می‌دهد و از اینترنت باز می‌شود؛ حتماً **HTTPS** را فعال کنید و رمز قوی بگذارید. اگر می‌خواهید فقط محلی باشد، از منوی `sudo sark` گزینهٔ «Panel access» را روی `127.0.0.1` بگذارید و با `ssh -L 8686:127.0.0.1:8686 root@IP_SERVER` وصل شوید.

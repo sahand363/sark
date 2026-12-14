@@ -148,10 +148,16 @@ func Render(ctx context.Context, rawURL string, waitMS int) (*FetchResult, error
 	defer os.RemoveAll(prof)
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(waitMS)*time.Millisecond+60*time.Second)
 	defer cancel()
+	pargs, pclean, pcheck, err := browserProxy(ctx, u.String())
+	if err != nil {
+		return nil, err
+	}
+	defer pclean()
 	args := []string{"--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--hide-scrollbars",
 		"--no-first-run", "--no-default-browser-check", "--mute-audio", "--user-data-dir=" + prof,
 		"--user-agent=" + UserAgent, "--window-size=1366,900", "--lang=en-US",
-		fmt.Sprintf("--virtual-time-budget=%d", waitMS), "--dump-dom", u.String()}
+		fmt.Sprintf("--virtual-time-budget=%d", waitMS)}
+	args = append(append(args, pargs...), "--dump-dom", u.String())
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + prof, "LANG=C.UTF-8"}
 	if v := os.Getenv("LD_LIBRARY_PATH"); v != "" {
@@ -164,7 +170,13 @@ func Render(ctx context.Context, rawURL string, waitMS int) (*FetchResult, error
 		if len(msg) > 1500 {
 			msg = msg[len(msg)-1500:]
 		}
+		if perr := pcheck(); perr != nil {
+			return nil, perr
+		}
 		return nil, fmt.Errorf("chromium failed: %v %s", err, msg)
+	}
+	if perr := pcheck(); perr != nil {
+		return nil, perr
 	}
 	res := &FetchResult{URL: u.String(), Status: 0, ContentType: "text/html"}
 	res.Title, res.Text = HTMLToText(out.String(), u.String())
@@ -207,16 +219,25 @@ func Screenshot(ctx context.Context, rawURL, device string, height, waitMS int) 
 	shot := filepath.Join(prof, "shot.png")
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(waitMS)*time.Millisecond+60*time.Second)
 	defer cancel()
+	pargs, pclean, pcheck, err := browserProxy(ctx, u.String())
+	if err != nil {
+		return nil, "", err
+	}
+	defer pclean()
 	args := []string{"--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--hide-scrollbars",
 		"--no-first-run", "--no-default-browser-check", "--mute-audio", "--user-data-dir=" + prof,
 		"--user-agent=" + ua, fmt.Sprintf("--window-size=%d,%d", w, h), "--force-device-scale-factor=1", "--lang=en-US",
-		fmt.Sprintf("--virtual-time-budget=%d", waitMS), "--screenshot=" + shot, u.String()}
+		fmt.Sprintf("--virtual-time-budget=%d", waitMS), "--screenshot=" + shot}
+	args = append(append(args, pargs...), u.String())
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + prof, "LANG=C.UTF-8"}
 	if v := os.Getenv("LD_LIBRARY_PATH"); v != "" {
 		cmd.Env = append(cmd.Env, "LD_LIBRARY_PATH="+v)
 	}
 	out, runErr := cmd.CombinedOutput()
+	if perr := pcheck(); perr != nil {
+		return nil, "", perr
+	}
 	raw, err := os.ReadFile(shot)
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
