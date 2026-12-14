@@ -177,7 +177,7 @@ func (m *Manager) Session(chatID int64) *Session {
 	defer m.mu.Unlock()
 	s := m.sess[chatID]
 	if s == nil {
-		s = &Session{m: m, chat: chatID, refs: map[string]refInfo{}, nodeRef: map[string]string{}, prepared: map[string]bool{}}
+		s = &Session{m: m, chat: chatID, refs: map[string]refInfo{}, nodeRef: map[string]string{}, docs: map[string]int64{}, prepared: map[string]bool{}}
 		m.sess[chatID] = s
 	}
 	return s
@@ -275,6 +275,7 @@ type Session struct {
 	refMu   sync.Mutex
 	refs    map[string]refInfo
 	nodeRef map[string]string // tab/backend -> ref
+	docs    map[string]int64  // tab -> document backend id at the last snapshot
 	nextRef int
 }
 
@@ -282,7 +283,7 @@ func (s *Session) resetDriver() {
 	s.drv, s.tab = nil, ""
 	s.prepared = map[string]bool{}
 	s.refMu.Lock()
-	s.refs, s.nodeRef = map[string]refInfo{}, map[string]string{}
+	s.refs, s.nodeRef, s.docs = map[string]refInfo{}, map[string]string{}, map[string]int64{}
 	s.refMu.Unlock()
 }
 
@@ -515,10 +516,25 @@ func (s *Session) snapshot(ctx context.Context, d Driver, max int) (string, erro
 	pw := map[int64]bool{}
 	var doc struct {
 		Root struct {
-			NodeID int64 `json:"nodeId"`
+			NodeID  int64 `json:"nodeId"`
+			Backend int64 `json:"backendNodeId"`
 		} `json:"root"`
 	}
-	if d.CDP(ctx, tab, "DOM.getDocument", map[string]any{"depth": 0}, &doc) == nil {
+	docOK := d.CDP(ctx, tab, "DOM.getDocument", map[string]any{"depth": 0}, &doc) == nil
+	if docOK {
+		// A new document (navigation) invalidates every ref of this tab, even
+		// when Chrome reuses backend node ids across documents.
+		s.refMu.Lock()
+		old, seen := s.docs[tab]
+		s.refMu.Unlock()
+		if seen && old != doc.Root.Backend {
+			s.clearTabRefs(tab)
+		}
+		s.refMu.Lock()
+		s.docs[tab] = doc.Root.Backend
+		s.refMu.Unlock()
+	}
+	if docOK {
 		var q struct {
 			NodeIDs []int64 `json:"nodeIds"`
 		}
@@ -539,7 +555,7 @@ func (s *Session) snapshot(ctx context.Context, d Driver, max int) (string, erro
 		}
 	}
 	s.refMu.Lock()
-	text, cut := renderAX(tree.Nodes, snapshotOpts{MaxChars: max, Passwords: pw, tab: tab, refFor: s.refFor(tab),
+	text, cut := renderAX(tree.Nodes, snapshotOpts{MaxChars: max, doc: doc.Root.Backend, Passwords: pw, tab: tab, refFor: s.refFor(tab),
 		onRef: func(ref string, i refInfo) { s.refs[ref] = i }})
 	s.refMu.Unlock()
 	var b strings.Builder
@@ -582,8 +598,31 @@ func stale(err error, ref string) error {
 	return err
 }
 
+// sameDoc fails when the tab now shows a different document than the one
+// the ref was taken in (the page navigated since the snapshot).
+func sameDoc(ctx context.Context, d Driver, tab string, i refInfo, ref string) error {
+	if i.Doc == 0 {
+		return nil
+	}
+	var doc struct {
+		Root struct {
+			Backend int64 `json:"backendNodeId"`
+		} `json:"root"`
+	}
+	if err := d.CDP(ctx, tab, "DOM.getDocument", map[string]any{"depth": 0}, &doc); err != nil {
+		return err
+	}
+	if doc.Root.Backend != i.Doc {
+		return fmt.Errorf("element %s is gone (the page changed); take a new browser_snapshot", ref)
+	}
+	return nil
+}
+
 // point scrolls an element into view and returns its center.
 func point(ctx context.Context, d Driver, tab string, i refInfo, ref string) (float64, float64, error) {
+	if err := sameDoc(ctx, d, tab, i, ref); err != nil {
+		return 0, 0, err
+	}
 	_ = d.CDP(ctx, tab, "DOM.scrollIntoViewIfNeeded", map[string]any{"backendNodeId": i.Backend}, nil)
 	var q struct {
 		Quads [][]float64 `json:"quads"`
@@ -751,6 +790,9 @@ func (s *Session) Hover(ctx context.Context, env Env, ref string) (string, error
 }
 
 func resolve(ctx context.Context, d Driver, tab string, i refInfo, ref string) (string, func(), error) {
+	if err := sameDoc(ctx, d, tab, i, ref); err != nil {
+		return "", func() {}, err
+	}
 	var r struct {
 		Object struct {
 			ObjectID string `json:"objectId"`

@@ -66,11 +66,13 @@ type refInfo struct {
 	Role     string
 	Name     string
 	Password bool
+	Doc      int64 // backend id of the document the ref was taken in
 }
 
 // snapshotOpts tunes rendering.
 type snapshotOpts struct {
 	MaxChars  int
+	doc       int64
 	Passwords map[int64]bool                 // backend ids of password inputs
 	refFor    func(backend int64) string     // stable ref per element
 	onRef     func(ref string, info refInfo) // records the ref
@@ -203,7 +205,7 @@ func renderAX(nodes []axNode, o snapshotOpts) (text string, truncated bool) {
 		}
 		if ref != "" {
 			attrs = append(attrs, "ref="+ref)
-			o.onRef(ref, refInfo{Tab: o.tab, Backend: n.Backend, Role: role, Name: name, Password: pw})
+			o.onRef(ref, refInfo{Tab: o.tab, Doc: o.doc, Backend: n.Backend, Role: role, Name: name, Password: pw})
 		}
 		for _, a := range attrs {
 			line += " [" + a + "]"
