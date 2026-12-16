@@ -36,6 +36,12 @@ async function render() {
     $("#enabled").checked = !!s.enabled;
     $("#stop").disabled = !s.controlling;
     $("#share").disabled = !s.enabled;
+    const diag = [];
+    if (s.lastCall) diag.push(`Last call: ${s.lastCall} ${(s.lastCallMs / 1000).toFixed(1)} s, ${new Date(s.lastCallAt).toLocaleTimeString()}`);
+    if (s.lastCallError) diag.push("Last error: " + s.lastCallError);
+    if (s.queued) diag.push(`${s.queued} answer(s) waiting to be resent`);
+    $("#diag").textContent = diag.join(" · ");
+    show($("#diag"), diag.length > 0);
     $("#controlling").textContent = s.controlling ? `sark is controlling ${s.controlling} tab${s.controlling > 1 ? "s" : ""} right now.` : "sark is not controlling any tab right now.";
   }
   const box = $("#prompts");

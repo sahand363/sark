@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.3.4 — 2026-12-17
+
+### Fixed
+- **PC Chrome: snapshot hung after the link flickered** (VPN on a phone hotspot). Chrome restarted the extension's service worker, which forgot which tabs it was driving while Chrome kept its debugger attached ("sark started debugging this browser" shown, popup said "not controlling any tab"), and the next DevTools command could wait forever. Extension **0.3.4**:
+  - restores its attached tabs on start from `chrome.debugger.getTargets()` (tabs it remembered in `storage.session` or in the sark group), after a cheap check command;
+  - every DevTools command has a time limit (20 s; 40 s for the accessibility tree) and fails with a clear error instead of hanging;
+  - an answer that cannot be sent because the socket is down is kept for 30 s and resent with the same call id after reconnecting;
+  - a stale socket's "replaced" goodbye no longer stops reconnecting.
+- **Server: calls fail at once when the PC drops** ("PC connection dropped; it reconnects by itself, try again in a few seconds") instead of waiting for the timeout. Pending calls now belong to the device, not the socket: when the PC comes back on a new socket, new calls go there and a resent answer for a call that still waits is accepted (calls left on a replaced socket fail after 15 s); a late answer for a finished call is dropped.
+
+### Changed
+- Extension popup shows the last call, how long it took, and the last error.
+
+## v0.3.3 — 2026-12-15
+
+### Fixed
+- **PC Chrome: "the device did not answer in time" on real sites (e.g. digikala.com).** Chrome splits WebSocket messages above ~64 KB into several frames; the device relay read one frame per message, so every larger answer (a page's accessibility tree, most screenshots) arrived cut, was silently dropped as bad JSON, and the call waited until its timeout. The relay now joins frames and reads JSON messages back to back (32 MB cap per message). This alone fixes extension 0.3.0 too.
+- Pages that stay at `readyState=interactive` (ads, trackers, slow links) no longer hold every action for up to 30 s: sark proceeds 2 s after `interactive`, never waits past its cap, and the snapshot says when a page is still loading.
+
+### Changed
+- **Compact snapshots built next to the browser.** New extension method `snapshot` (extension **0.3.3**) reads the accessibility tree on the PC, keeps only what the outline needs, marks password fields locally (no per-field round trips), caps it in reading order (40 000 nodes / ~1.5 MB) and sends it gzip+base64. digikala.com product page: raw tree ~700 KB → ~25 KB on the wire; a synthetic 58 000-node shop page: ~21–26 MB → ~230 KB. The server's own Chromium uses the same compaction in Go (`compactAX`), so both backends render identical outlines; a test runs the Go and JS compaction on real Chromium trees and wants the same result.
+- Old extensions keep working through the raw DevTools path; the agent is told once to suggest updating the extension.
+- Per-call time limits for the PC (30 s; 45 s for snapshot, screenshot and navigation) with an error the model can act on (heavy page / slow link, don't retry blindly) instead of a generic timeout. The server Chromium accepts DevTools messages up to 256 MB (was 64 MB; a 5 000-card page broke the session).
+
 ## v0.3.2 — 2026-12-15
 
 (v0.3.1 tag was used by mistake; this is the fix release.)

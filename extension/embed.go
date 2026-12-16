@@ -7,11 +7,12 @@ import (
 	"archive/zip"
 	"bytes"
 	"embed"
+	"encoding/json"
 	"io/fs"
 	"time"
 )
 
-//go:embed manifest.json background.js policy.js page-fns.js popup.html popup.js popup.css icons/*.png README.txt
+//go:embed manifest.json background.js policy.js page-fns.js snapshot.js popup.html popup.js popup.css icons/*.png README.txt
 var FS embed.FS
 
 // Folder is the top folder inside the zip (the one to "Load unpacked").
@@ -44,4 +45,17 @@ func Zip() ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// Version is the extension version in manifest.json.
+func Version() string {
+	b, err := FS.ReadFile("manifest.json")
+	if err != nil {
+		return ""
+	}
+	var m struct {
+		Version string `json:"version"`
+	}
+	_ = json.Unmarshal(b, &m)
+	return m.Version
 }

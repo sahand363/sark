@@ -6,7 +6,7 @@
 // "sark" tab group, only http(s) pages, never a blocked site, and only the
 // DevTools methods in policy.js. docs/device-protocol.md has the format.
 "use strict";
-importScripts("policy.js", "page-fns.js");
+importScripts("policy.js", "page-fns.js", "snapshot.js");
 
 const VERSION = chrome.runtime.getManifest().version;
 const GROUP_TITLE = "sark";
@@ -14,6 +14,9 @@ const GROUP_COLOR = "orange";
 const PING_MS = 20000;          // WebSocket traffic keeps the worker alive (Chrome 116+)
 const MAX_BACKOFF_MS = 60000;
 const PROMPT_TIMEOUT_MS = 120000;
+const CMD_TIMEOUT_MS = 20000;   // one DevTools command; a hung one errors instead of hanging the call
+const AX_TIMEOUT_MS = 40000;    // Accessibility.getFullAXTree on a heavy page
+const OUTBOX_MS = 30000;        // replies kept while the socket is down, resent after reconnect
 
 let ws = null;
 let backoff = 1000;
@@ -24,6 +27,7 @@ let stoppedAt = 0;              // last Stop press: in-flight calls fail as "sto
 let pairWaiter = null;          // resolves the popup's pair request
 const attached = new Set();     // tab ids with our debugger attached
 const prompts = new Map();      // prompt id -> { resolve, timer, chatTitle }
+let outbox = [];                // [{ reply, until }] answers the socket could not take
 
 // ---------- storage ----------
 
@@ -67,6 +71,23 @@ function wsUrl(panel) {
 function send(obj) {
   if (ws && ws.readyState === WebSocket.OPEN) { ws.send(JSON.stringify(obj)); return true; }
   return false;
+}
+
+// sendReply sends an answer, or keeps it for OUTBOX_MS and resends it with
+// the same call id once connected again (the server takes it if the call
+// still waits, else drops it).
+function sendReply(reply) {
+  if (send(reply)) return;
+  outbox.push({ reply, until: Date.now() + OUTBOX_MS });
+}
+
+function flushOutbox() {
+  const now = Date.now(), keep = [];
+  for (const o of outbox) {
+    if (o.until < now) continue;
+    if (!send(o.reply)) keep.push(o);
+  }
+  outbox = keep;
 }
 
 function emit(event, data) { send({ type: "event", event, data: data || {} }); }
@@ -123,9 +144,11 @@ async function onMessage(sock, raw) {
       backoff = 1000;
       await setCfg({ deviceId: m.device_id, deviceName: m.name || "", deny: (m.config && m.config.deny) || [] });
       await setStatus("connected");
+      flushOutbox();
       emit("state", await stateNow());
       break;
     case "bye": {
+      if (sock !== ws) break; // a stale socket's goodbye ("replaced") is not about the live one
       const msg = (m.error && m.error.message) || m.reason || "disconnected";
       if (m.reason === "revoked") {
         noReconnect = true;
@@ -150,6 +173,8 @@ async function onMessage(sock, raw) {
       break;
     case "req": {
       let reply;
+      const t0 = Date.now();
+      const what = m.method === "cdp" && m.params ? "cdp " + m.params.method : m.method;
       try {
         const result = await handle(m.method, m.params || {});
         reply = { type: "res", id: m.id, result: result === undefined ? {} : result };
@@ -158,7 +183,10 @@ async function onMessage(sock, raw) {
         if (Date.now() - stoppedAt < 3000) code = "stopped";
         reply = { type: "res", id: m.id, error: { code, message: String(e.message || e) } };
       }
-      if (ws === sock) sock.send(JSON.stringify(reply));
+      sendReply(reply); // on whichever socket is live now
+      const diag = { lastCall: what, lastCallMs: Date.now() - t0, lastCallAt: Date.now() };
+      if (reply.error) diag.lastCallError = what + ": " + reply.error.message;
+      chrome.storage.session.set(diag).catch(() => {});
       break;
     }
   }
@@ -214,27 +242,72 @@ async function sarkTabs() {
 
 // ---------- debugger ----------
 
+// withTimeout fails with a clear error if p does not settle in ms.
+function withTimeout(p, ms, what) {
+  let timer;
+  const t = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(fail("failed", "Chrome did not finish " + what + " within " + Math.round(ms / 1000) + " s (the page may be frozen or very heavy)")), ms);
+  });
+  return Promise.race([p, t]).finally(() => clearTimeout(timer));
+}
+
+// dbg is chrome.debugger.sendCommand with a time limit: a command Chrome
+// never answers (busy page, worker restarted mid-command) used to hang the
+// call until the server gave up.
+function dbg(tabId, method, params, ms) {
+  if (!ms) ms = method === "Accessibility.getFullAXTree" ? AX_TIMEOUT_MS : CMD_TIMEOUT_MS;
+  return withTimeout(chrome.debugger.sendCommand({ tabId }, method, params || {}), ms, method);
+}
+
+// The attached tab ids also live in storage.session: Chrome keeps the
+// debugger attached when it restarts this worker, but memory is lost.
+function saveAttached() { chrome.storage.session.set({ attached: [...attached] }).catch(() => {}); }
+function markAttached(tabId) { attached.add(tabId); saveAttached(); }
+function markDetached(tabId) { const had = attached.delete(tabId); if (had) saveAttached(); return had; }
+
+// restoreAttached runs at worker start: tabs Chrome still has our debugger
+// on (and that are ours: remembered, or in the sark group) go back into
+// attached after a cheap command proves the session works.
+async function restoreAttached() {
+  try {
+    const s = await chrome.storage.session.get({ attached: [] });
+    const known = new Set(s.attached || []);
+    const g = await groupId();
+    const targets = await chrome.debugger.getTargets();
+    for (const t of targets) {
+      if (!t.attached || !t.tabId || attached.has(t.tabId)) continue;
+      let ours = known.has(t.tabId);
+      if (!ours && g >= 0) { try { ours = (await chrome.tabs.get(t.tabId)).groupId === g; } catch (e) { /* closed */ } }
+      if (!ours) continue;
+      try { await dbg(t.tabId, "Runtime.evaluate", { expression: "1", returnByValue: true }, 5000); attached.add(t.tabId); } catch (e) { /* not ours, or dead */ }
+    }
+  } catch (e) { console.warn("sark: restore", e); }
+  saveAttached();
+  updateBadge();
+}
+const restored = restoreAttached();
+
 async function attach(tabId) {
+  await restored;
   if (attached.has(tabId)) return;
   try {
-    await chrome.debugger.attach({ tabId }, "1.3");
+    await withTimeout(chrome.debugger.attach({ tabId }, "1.3"), CMD_TIMEOUT_MS, "attaching to the tab");
   } catch (e) {
     const msg = String(e.message || e);
     if (/already attached/i.test(msg)) {
       // after a worker restart we may still be attached: check it is ours
-      try { await chrome.debugger.sendCommand({ tabId }, "Page.getLayoutMetrics", {}); attached.add(tabId); updateBadge(); return; } catch (e2) { /* someone else */ }
+      try { await dbg(tabId, "Runtime.evaluate", { expression: "1", returnByValue: true }, 5000); markAttached(tabId); updateBadge(); return; } catch (e2) { /* someone else */ }
       throw fail("failed", "another debugger (DevTools?) is attached to that tab; close DevTools there");
     }
     throw fail("failed", "could not control the tab: " + msg);
   }
-  attached.add(tabId);
+  markAttached(tabId);
   updateBadge();
   emit("state", await stateNow());
 }
 
 async function detach(tabId) {
-  if (!attached.has(tabId)) return;
-  attached.delete(tabId);
+  if (!markDetached(tabId)) return;
   try { await chrome.debugger.detach({ tabId }); } catch (e) { /* already gone */ }
   updateBadge();
 }
@@ -250,8 +323,9 @@ async function detachAll(why) {
 async function cmd(tabId, method, params) {
   await attach(tabId);
   try {
-    return await chrome.debugger.sendCommand({ tabId }, method, params || {});
+    return await dbg(tabId, method, params);
   } catch (e) {
+    if (e.code) throw e;
     throw fail("failed", String(e.message || e));
   }
 }
@@ -325,9 +399,60 @@ async function handle(method, p) {
       if (r.exceptionDetails) throw fail("failed", "page script error: " + ((r.exceptionDetails.exception && r.exceptionDetails.exception.description) || r.exceptionDetails.text));
       return { value: r.result ? r.result.value : null };
     }
+    case "snapshot": {
+      const t = await controlledTab(p.tab);
+      const cur = SARK_POLICY.checkUrl(t.url || t.pendingUrl || "", c.deny);
+      if (cur) { await detach(t.id); throw fail("denied", "the tab is on a page sark may not use: " + cur); }
+      return snapshot(t.id, !!p.gzip);
+    }
     case "release": await detachAll(""); return {};
   }
   throw fail("unsupported", "unknown method " + method);
+}
+
+// ---------- compact snapshot ----------
+
+// snapshot reads the accessibility tree here and sends only what the
+// server's outline needs (snapshot.js), optionally gzipped. Shipping the raw
+// tree of a heavy page (many MB) over a slow link timed out.
+async function snapshot(tabId, gzip) {
+  const t0 = Date.now();
+  let page = { url: "", title: "", ready: "" };
+  try {
+    const r = await cmd(tabId, "Runtime.evaluate", { expression: "(" + self.SARK_PAGE_FNS.pageInfo + ").apply(null, [])", returnByValue: true });
+    if (r && r.result && r.result.value) page = r.result.value;
+  } catch (e) { /* the tree below still works */ }
+  const tree = await cmd(tabId, "Accessibility.getFullAXTree", {});
+  const t1 = Date.now();
+  const pw = [];
+  let doc = 0;
+  try {
+    const d = await cmd(tabId, "DOM.getDocument", { depth: 0 });
+    doc = d.root.backendNodeId || 0;
+    const q = await cmd(tabId, "DOM.querySelectorAll", { nodeId: d.root.nodeId, selector: "input[type=password]" });
+    for (const id of (q.nodeIds || []).slice(0, SARK_SNAPSHOT.MAX_PW)) {
+      try { const dn = await cmd(tabId, "DOM.describeNode", { nodeId: id }); pw.push(dn.node.backendNodeId); } catch (e) { /* gone */ }
+    }
+  } catch (e) { doc = 0; }
+  const ct = SARK_SNAPSHOT.compact(tree.nodes || [], pw, doc);
+  const json = JSON.stringify(ct);
+  const stats = { raw_nodes: ct.total, nodes: ct.nodes.length, cut: !!ct.cut, json_chars: json.length, ax_ms: t1 - t0 };
+  if (gzip && typeof CompressionStream === "function") {
+    const data = await gzipBase64(json);
+    stats.gzip_b64_chars = data.length;
+    stats.ms = Date.now() - t0;
+    return { page, enc: "gzip", data, stats };
+  }
+  stats.ms = Date.now() - t0;
+  return { page, tree: ct, stats };
+}
+
+async function gzipBase64(text) {
+  const stream = new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"));
+  const buf = new Uint8Array(await new Response(stream).arrayBuffer());
+  let bin = "";
+  for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+  return btoa(bin);
 }
 
 // ---------- permission prompt ----------
@@ -371,7 +496,7 @@ chrome.notifications.onClosed.addListener((id, byUser) => { if (byUser) answerPr
 
 chrome.debugger.onDetach.addListener((src, reason) => {
   if (!src.tabId || !attached.has(src.tabId)) return;
-  attached.delete(src.tabId);
+  markDetached(src.tabId);
   updateBadge();
   if (reason === "canceled_by_user") { // the user closed Chrome's "sark is debugging" bar
     stoppedAt = Date.now();
@@ -390,7 +515,7 @@ chrome.debugger.onEvent.addListener((src, method, params) => {
 
 chrome.tabs.onRemoved.addListener(tabId => {
   if (!attached.has(tabId)) return; // other tabs are none of the server's business
-  attached.delete(tabId);
+  markDetached(tabId);
   emit("tab.closed", { tab: String(tabId) });
   updateBadge();
 });
@@ -469,8 +594,10 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         return { ok: true };
       case "status": {
         const c = await getCfg();
-        const s = await chrome.storage.session.get({ prompts: [] });
+        await restored;
+        const s = await chrome.storage.session.get({ prompts: [], lastCall: "", lastCallMs: 0, lastCallAt: 0, lastCallError: "" });
         return { ...c, token: undefined, paired: !!c.token, controlling: attached.size, prompts: s.prompts, version: VERSION,
+          lastCall: s.lastCall, lastCallMs: s.lastCallMs, lastCallAt: s.lastCallAt, lastCallError: s.lastCallError, queued: outbox.length,
           connected: !!(ws && ws.readyState === WebSocket.OPEN) && c.status === "connected" };
       }
     }
