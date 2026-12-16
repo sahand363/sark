@@ -1,7 +1,10 @@
 package browser
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
@@ -12,6 +15,7 @@ import (
 
 	"golang.org/x/net/websocket"
 
+	"github.com/sahand363/sark/extension"
 	"github.com/sahand363/sark/internal/devices"
 	"github.com/sahand363/sark/internal/store"
 )
@@ -19,13 +23,16 @@ import (
 // fakeChrome plays the extension: it answers the "browser" methods by driving
 // a real headless Chromium, and only touches tabs it opened itself.
 type fakeChrome struct {
-	l       *local
-	mu      sync.Mutex
-	created map[string]bool
-	allow   bool
-	prompts int
-	ws      *websocket.Conn
-	wmu     sync.Mutex
+	old       bool          // plays a 0.3.0 extension (no "snapshot")
+	snapDelay time.Duration // a slow PC link
+	snaps     int
+	l         *local
+	mu        sync.Mutex
+	created   map[string]bool
+	allow     bool
+	prompts   int
+	ws        *websocket.Conn
+	wmu       sync.Mutex
 }
 
 func (f *fakeChrome) send(m devices.Message) {
@@ -119,6 +126,29 @@ func (f *fakeChrome) handle(ctx context.Context, method string, raw json.RawMess
 			out = json.RawMessage(`{}`)
 		}
 		return out, nil
+	case "snapshot":
+		f.mu.Lock()
+		old, delay := f.old, f.snapDelay
+		f.snaps++
+		f.mu.Unlock()
+		if old {
+			return fail(devices.ErrCodeUnsupported, errors.New("unknown method snapshot"))
+		}
+		if e := own(); e != nil {
+			return nil, e
+		}
+		time.Sleep(delay)
+		var pi pageInfo
+		_ = f.l.Call(ctx, p.Tab, "pageInfo", "", nil, &pi)
+		tree, err := cdpSnapshot(ctx, f.l, p.Tab)
+		if err != nil {
+			return fail("failed", err)
+		}
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		_ = json.NewEncoder(zw).Encode(tree)
+		_ = zw.Close()
+		return map[string]any{"page": pi, "enc": "gzip", "data": base64.StdEncoding.EncodeToString(buf.Bytes())}, nil
 	case "page.call":
 		if e := own(); e != nil {
 			return nil, e
@@ -221,6 +251,9 @@ func TestRemoteSessionThroughRelay(t *testing.T) {
 	if fc.prompts != 2 {
 		t.Fatalf("prompts = %d, want 2 (asked once per chat)", fc.prompts)
 	}
+	if fc.snaps == 0 {
+		t.Fatal("the compact snapshot method was not used")
+	}
 
 	// deny list and schemes are enforced on the server side too
 	for _, u := range []string{"https://blocked.example/x", "https://www.blocked.example", "file:///etc/passwd", "chrome://settings"} {
@@ -264,5 +297,72 @@ func TestRemoteSessionThroughRelay(t *testing.T) {
 	}
 	if out, err := s.Navigate(ctx, env, page.URL); err != nil || !strings.Contains(out, "headless Chromium") {
 		t.Fatalf("server after switch: %v\n%s", err, out)
+	}
+}
+
+// TestRemoteSnapshotFallbackAndTimeout: an old extension without "snapshot"
+// still works (raw DevTools path, with an update hint), and a PC that is too
+// slow gets a clear error instead of a generic one.
+func TestRemoteSnapshotFallbackAndTimeout(t *testing.T) {
+	needChromium(t)
+	page := testServer()
+	defer page.Close()
+	m, st := newManager(t)
+	m.Hub.OnEvent = m.OnDeviceEvent
+	relay := httptest.NewServer(m.Hub.Handler())
+	defer relay.Close()
+	wsURL := "ws" + strings.TrimPrefix(relay.URL, "http") + "/api/devices/ws"
+	tok := devices.NewToken()
+	dev := store.Device{Name: "Old PC", Kind: devices.KindChrome, TokenHash: devices.HashToken(tok)}
+	if err := st.AddDevice(&dev); err != nil {
+		t.Fatal(err)
+	}
+	const chat = 9
+	if err := m.SetCurrent(chat, &Target{Device: dev.ID}); err != nil {
+		t.Fatal(err)
+	}
+	s := m.Session(chat)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	env := Env{ChatID: chat, ChatTitle: "old ext"}
+	l, err := launchLocal(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	fc := &fakeChrome{l: l, created: map[string]bool{}, allow: true, old: true}
+	fc.run(t, wsURL, tok)
+	for i := 0; i < 50 && !m.Hub.Online(dev.ID); i++ {
+		time.Sleep(50 * time.Millisecond)
+	}
+	out, err := s.Navigate(ctx, env, page.URL)
+	if err != nil || !strings.Contains(out, `button "Order"`) || !strings.Contains(out, "update it to v"+extension.Version()) {
+		t.Fatalf("old extension: %v\n%s", err, out)
+	}
+	out, err = s.Snapshot(ctx, env)
+	if err != nil || strings.Contains(out, "update it to") || fc.snaps != 1 {
+		t.Fatalf("hint should show once and snapshot asked once: %v snaps=%d\n%s", err, fc.snaps, out)
+	}
+
+	// new extension, slow link: the snapshot runs out of time with a clear message
+	s.mu.Lock()
+	s.drv.(*remote).noSnap.Store(false)
+	s.mu.Unlock()
+	fc.mu.Lock()
+	fc.old, fc.snapDelay = false, 3*time.Second
+	fc.mu.Unlock()
+	saved := pcSlowCallTimeout
+	pcSlowCallTimeout = time.Second
+	defer func() { pcSlowCallTimeout = saved }()
+	_, err = s.Snapshot(ctx, env)
+	if err == nil || !strings.Contains(err.Error(), "did not answer the page snapshot within") || !strings.Contains(err.Error(), "heavy") || !devices.IsCode(err, devices.ErrCodeTimeout) {
+		t.Fatalf("timeout: %v", err)
+	}
+	pcSlowCallTimeout = saved
+	fc.mu.Lock()
+	fc.snapDelay = 0
+	fc.mu.Unlock()
+	if out, err := s.Snapshot(ctx, env); err != nil || !strings.Contains(out, `button "Order"`) {
+		t.Fatalf("after timeout: %v\n%s", err, out)
 	}
 }

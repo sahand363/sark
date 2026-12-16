@@ -97,7 +97,7 @@ func launchLocal(ctx context.Context) (*local, error) {
 	if err != nil {
 		return fail(err)
 	}
-	ws.MaxPayloadBytes = 64 << 20
+	ws.MaxPayloadBytes = 256 << 20 // a heavy page's raw accessibility tree is tens of MB
 	l.c = newCDPConn(ws, l.onEvent)
 	if err := l.c.call(ctx, "", "Target.setDiscoverTargets", map[string]any{"discover": true}, nil); err != nil {
 		return fail(err)

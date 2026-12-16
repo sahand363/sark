@@ -69,6 +69,7 @@ const (
 	ErrCodeFailed      = "failed"      // the action itself failed (CDP error, navigation error)
 	ErrCodeOffline     = "offline"     // server side: device not connected
 	ErrCodeTimeout     = "timeout"     // server side: no answer in time
+	ErrCodeDropped     = "dropped"     // server side: the connection dropped while the call waited
 	ErrCodeUnsupported = "unsupported" // method unknown to this device kind
 )
 

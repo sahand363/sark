@@ -390,7 +390,7 @@ func (s *Session) ensure(ctx context.Context, env Env) (Driver, error) {
 		var ans struct {
 			Allowed bool `json:"allowed"`
 		}
-		err := r.call(pctx, "control.request", map[string]any{"chat_id": s.chat, "chat_title": env.ChatTitle, "timeout_sec": int(permissionWait.Seconds())}, &ans)
+		err := r.callT(pctx, 0, "the permission prompt", "control.request", map[string]any{"chat_id": s.chat, "chat_title": env.ChatTitle, "timeout_sec": int(permissionWait.Seconds())}, &ans)
 		if err != nil {
 			return nil, err
 		}
@@ -448,21 +448,48 @@ func (s *Session) info(ctx context.Context, d Driver, tab string) pageInfo {
 	return pi
 }
 
-// waitReady waits for the page to finish loading (best effort).
+// readyGrace is how long a page may sit at "interactive" (DOM parsed,
+// images/ads/trackers still loading) before sark treats it as ready. Heavy
+// shop pages on a slow link may take minutes to reach "complete".
+const readyGrace = 2 * time.Second
+
+// waitReady waits for the page to finish loading (best effort). It never
+// blocks longer than max.
 func waitReady(ctx context.Context, d Driver, tab string, max time.Duration) {
 	end := time.Now().Add(max)
-	for time.Now().Before(end) {
+	var interactiveSince time.Time
+	for {
+		left := time.Until(end)
+		if left <= 0 || ctx.Err() != nil {
+			return
+		}
 		var st string
-		cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		cctx, cancel := context.WithTimeout(ctx, min(3*time.Second, left))
 		err := d.Call(cctx, tab, "readyState", "", nil, &st)
 		cancel()
-		if err == nil && st == "complete" {
+		if err == nil {
+			switch st {
+			case "complete":
+				return
+			case "interactive":
+				if interactiveSince.IsZero() {
+					interactiveSince = time.Now()
+				} else if time.Since(interactiveSince) >= readyGrace {
+					return
+				}
+			default:
+				interactiveSince = time.Time{}
+			}
+		}
+		pause := min(250*time.Millisecond, time.Until(end))
+		if pause <= 0 {
 			return
 		}
-		if ctx.Err() != nil {
+		select {
+		case <-ctx.Done():
 			return
+		case <-time.After(pause):
 		}
-		time.Sleep(250 * time.Millisecond)
 	}
 }
 
@@ -494,53 +521,32 @@ func (s *Session) clearTabRefs(tab string) {
 	}
 }
 
-// snapshot renders the current tab.
-func (s *Session) snapshot(ctx context.Context, d Driver, max int) (string, error) {
-	tab, err := s.curTab(ctx, d)
-	if err != nil {
-		return "", err
-	}
-	s.prepare(ctx, d, tab)
-	pi := s.info(ctx, d, tab)
-	if d.Remote() {
-		if err := CheckURL(pi.URL, true, s.prefs().Deny); err != nil && pi.URL != "" {
-			return "", fmt.Errorf("the current tab is %s: %v", pi.URL, err)
-		}
-	}
+// cdpSnapshot builds the compact tree with plain DevTools calls: the
+// server's Chromium, and the user's Chrome with an extension older than
+// 0.3.3 (one round trip per call, and the whole raw tree over the link).
+func cdpSnapshot(ctx context.Context, d Driver, tab string) (*compactTree, error) {
 	var tree struct {
 		Nodes []axNode `json:"nodes"`
 	}
 	if err := d.CDP(ctx, tab, "Accessibility.getFullAXTree", nil, &tree); err != nil {
-		return "", err
+		return nil, err
 	}
-	pw := map[int64]bool{}
+	var pw []int64
 	var doc struct {
 		Root struct {
 			NodeID  int64 `json:"nodeId"`
 			Backend int64 `json:"backendNodeId"`
 		} `json:"root"`
 	}
-	docOK := d.CDP(ctx, tab, "DOM.getDocument", map[string]any{"depth": 0}, &doc) == nil
-	if docOK {
-		// A new document (navigation) invalidates every ref of this tab, even
-		// when Chrome reuses backend node ids across documents.
-		s.refMu.Lock()
-		old, seen := s.docs[tab]
-		s.refMu.Unlock()
-		if seen && old != doc.Root.Backend {
-			s.clearTabRefs(tab)
-		}
-		s.refMu.Lock()
-		s.docs[tab] = doc.Root.Backend
-		s.refMu.Unlock()
-	}
-	if docOK {
+	if d.CDP(ctx, tab, "DOM.getDocument", map[string]any{"depth": 0}, &doc) != nil {
+		doc.Root.Backend = 0
+	} else {
 		var q struct {
 			NodeIDs []int64 `json:"nodeIds"`
 		}
 		if d.CDP(ctx, tab, "DOM.querySelectorAll", map[string]any{"nodeId": doc.Root.NodeID, "selector": "input[type=password]"}, &q) == nil {
 			for i, id := range q.NodeIDs {
-				if i >= 20 {
+				if i >= compactMaxPw {
 					break
 				}
 				var dn struct {
@@ -549,22 +555,80 @@ func (s *Session) snapshot(ctx context.Context, d Driver, max int) (string, erro
 					} `json:"node"`
 				}
 				if d.CDP(ctx, tab, "DOM.describeNode", map[string]any{"nodeId": id}, &dn) == nil {
-					pw[dn.Node.Backend] = true
+					pw = append(pw, dn.Node.Backend)
 				}
 			}
 		}
 	}
+	return compactAX(tree.Nodes, pw, doc.Root.Backend), nil
+}
+
+// snapshot renders the current tab.
+func (s *Session) snapshot(ctx context.Context, d Driver, max int) (string, error) {
+	tab, err := s.curTab(ctx, d)
+	if err != nil {
+		return "", err
+	}
+	s.prepare(ctx, d, tab)
+	var tree *compactTree
+	var pi pageInfo
+	note := ""
+	if r, ok := d.(*remote); ok {
+		old := r.noSnap.Load()
+		tree, pi, err = r.Snapshot(ctx, tab)
+		if errors.Is(err, errNoSnapshot) {
+			tree, err = nil, nil
+			if !old { // say it once per session
+				note = "\nNote: " + r.updateHint()
+			}
+		} else if err != nil {
+			return "", err
+		}
+	}
+	if tree == nil {
+		pi = s.info(ctx, d, tab)
+		if d.Remote() && pi.URL != "" {
+			if err := CheckURL(pi.URL, true, s.prefs().Deny); err != nil {
+				return "", fmt.Errorf("the current tab is %s: %v", pi.URL, err)
+			}
+		}
+		if tree, err = cdpSnapshot(ctx, d, tab); err != nil {
+			return "", err
+		}
+	}
+	if d.Remote() && pi.URL != "" {
+		if err := CheckURL(pi.URL, true, s.prefs().Deny); err != nil {
+			return "", fmt.Errorf("the current tab is %s: %v", pi.URL, err)
+		}
+	}
+	if tree.Doc != 0 {
+		// A new document (navigation) invalidates every ref of this tab, even
+		// when Chrome reuses backend node ids across documents.
+		s.refMu.Lock()
+		old, seen := s.docs[tab]
+		s.refMu.Unlock()
+		if seen && old != tree.Doc {
+			s.clearTabRefs(tab)
+		}
+		s.refMu.Lock()
+		s.docs[tab] = tree.Doc
+		s.refMu.Unlock()
+	}
 	s.refMu.Lock()
-	text, cut := renderAX(tree.Nodes, snapshotOpts{MaxChars: max, doc: doc.Root.Backend, Passwords: pw, tab: tab, refFor: s.refFor(tab),
+	text, cut := renderAX(tree.toAX(), snapshotOpts{MaxChars: max, doc: tree.Doc, Passwords: tree.passwordSet(), tab: tab, refFor: s.refFor(tab),
 		onRef: func(ref string, i refInfo) { s.refs[ref] = i }})
 	s.refMu.Unlock()
 	var b strings.Builder
 	fmt.Fprintf(&b, "Page URL: %s\nPage title: %s\n", pi.URL, pi.Title)
 	b.WriteString("Page snapshot (use the [ref=…] values with browser_click / browser_type / browser_select / browser_hover):\n")
 	b.WriteString(text)
-	if cut {
+	if cut || tree.Cut {
 		b.WriteString("\n… (snapshot cut here; the page is long. Act on what you see, or scroll with browser_press PageDown and snapshot again)")
 	}
+	if pi.Ready != "" && pi.Ready != "complete" {
+		b.WriteString("\n(the page is still loading; if content you expect is missing, call browser_wait with time_sec 3–5 and look again)")
+	}
+	b.WriteString(note)
 	return b.String(), nil
 }
 
@@ -641,8 +705,13 @@ func point(ctx context.Context, d Driver, tab string, i refInfo, ref string) (fl
 }
 
 func (s *Session) after(ctx context.Context, d Driver, did string) (string, error) {
+	return s.afterWait(ctx, d, did, 10*time.Second)
+}
+
+// afterWait is after with its own load wait (Navigate already waited).
+func (s *Session) afterWait(ctx context.Context, d Driver, did string, wait time.Duration) (string, error) {
 	time.Sleep(400 * time.Millisecond)
-	waitReady(ctx, d, s.tab, 10*time.Second)
+	waitReady(ctx, d, s.tab, wait)
 	snap, err := s.snapshot(ctx, d, actionSnapMax)
 	if err != nil {
 		return s.header(d) + did + "\n(could not read the page afterwards: " + err.Error() + ")", nil
@@ -726,7 +795,7 @@ func (s *Session) Navigate(ctx context.Context, env Env, target string) (string,
 		s.clearTabRefs(tab)
 		time.Sleep(300 * time.Millisecond)
 		waitReady(ctx, d, tab, 20*time.Second)
-		return s.after(ctx, d, did)
+		return s.afterWait(ctx, d, did, 3*time.Second)
 	})
 }
 

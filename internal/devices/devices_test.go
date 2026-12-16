@@ -2,7 +2,9 @@ package devices
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"net"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -278,5 +280,182 @@ func waitEvent(t *testing.T, ch chan string, prefix string) {
 		case <-time.After(5 * time.Second):
 			t.Fatalf("no %s event", prefix)
 		}
+	}
+}
+
+// fragWriter writes client WebSocket frames by hand, splitting each message
+// into pieces of at most chunk bytes the way Chrome does above ~64 KB.
+type fragWriter struct {
+	c     net.Conn
+	chunk int
+}
+
+func (f *fragWriter) send(t *testing.T, m Message) {
+	t.Helper()
+	b, _ := json.Marshal(m)
+	for off := 0; off < len(b) || off == 0; off += f.chunk {
+		end := min(off+f.chunk, len(b))
+		op := byte(1) // text
+		if off > 0 {
+			op = 0 // continuation
+		}
+		var fin byte
+		if end == len(b) {
+			fin = 0x80
+		}
+		p := b[off:end]
+		hdr := []byte{fin | op}
+		switch {
+		case len(p) < 126:
+			hdr = append(hdr, 0x80|byte(len(p)))
+		case len(p) < 1<<16:
+			hdr = append(hdr, 0x80|126, byte(len(p)>>8), byte(len(p)))
+		default:
+			hdr = append(hdr, 0x80|127)
+			hdr = binary.BigEndian.AppendUint64(hdr, uint64(len(p)))
+		}
+		mask := []byte{1, 2, 3, 4}
+		hdr = append(hdr, mask...)
+		mp := make([]byte, len(p))
+		for i := range p {
+			mp[i] = p[i] ^ mask[i%4]
+		}
+		if _, err := f.c.Write(append(hdr, mp...)); err != nil {
+			t.Fatal(err)
+		}
+		if end == len(b) {
+			break
+		}
+	}
+}
+
+// TestRelayFragmentedMessages: answers split over many frames (Chrome does
+// this for anything above ~64 KB) arrive whole, and the stream stays in step.
+func TestRelayFragmentedMessages(t *testing.T) {
+	h, st, url := newHub(t)
+	tok := NewToken()
+	dev := store.Device{Name: "Frag PC", Kind: KindChrome, TokenHash: HashToken(tok)}
+	if err := st.AddDevice(&dev); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := websocket.NewConfig(url, "chrome-extension://abcdef/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tcp, err := net.Dial("tcp", cfg.Location.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := websocket.NewClient(cfg, tcp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	fw := &fragWriter{c: tcp, chunk: 7}
+	fw.send(t, Message{Type: TypeHello, Token: tok, Kind: KindChrome, Version: "0.3.3"}) // tiny pieces
+	var w Message
+	if err := websocket.JSON.Receive(ws, &w); err != nil || w.Type != TypeWelcome {
+		t.Fatalf("welcome: %+v %v", w, err)
+	}
+	fw.chunk = 61000
+	big := strings.Repeat("ab€", 150000) // ~750 KB
+	go func() {
+		for i := 0; i < 2; i++ {
+			var m Message
+			if err := websocket.JSON.Receive(ws, &m); err != nil {
+				return
+			}
+			if m.Type != TypeReq {
+				i--
+				continue
+			}
+			res, _ := json.Marshal(map[string]string{"data": big, "method": m.Method})
+			fw.send(t, Message{Type: TypeRes, ID: m.ID, Result: res})
+		}
+	}()
+	for _, method := range []string{"first", "second"} {
+		var out map[string]string
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := h.Call(ctx, dev.ID, method, nil, &out)
+		cancel()
+		if err != nil || out["data"] != big || out["method"] != method {
+			t.Fatalf("%s: %v (got %d bytes)", method, err, len(out["data"]))
+		}
+	}
+}
+
+// pairDevice pairs a fake device and returns it with its id and token.
+func pairDevice(t *testing.T, h *Hub, url string) (*fakeDevice, int64, string) {
+	t.Helper()
+	code, _ := h.Pair.NewCode()
+	d := dial(t, url)
+	d.send(t, Message{Type: TypePair, Code: code, Kind: KindChrome, Name: "pc"})
+	p := d.next(t, TypePaired)
+	d.next(t, TypeWelcome)
+	return d, p.DeviceID, p.Token
+}
+
+func TestDropFailsPendingCalls(t *testing.T) {
+	h, _, url := newHub(t)
+	d, id, _ := pairDevice(t, h, url)
+	errc := make(chan error, 1)
+	start := time.Now()
+	go func() { errc <- h.Call(context.Background(), id, "snapshot", nil, nil) }()
+	d.next(t, TypeReq)
+	_ = d.ws.Close() // the PC's link drops while the call waits
+	select {
+	case err := <-errc:
+		if !IsCode(err, ErrCodeDropped) || !strings.Contains(err.Error(), "reconnects by itself") {
+			t.Fatalf("want dropped, got %v", err)
+		}
+		if time.Since(start) > 5*time.Second {
+			t.Fatalf("took %v", time.Since(start))
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("call still waiting after the device dropped")
+	}
+}
+
+func TestResentReplyAfterReconnect(t *testing.T) {
+	h, _, url := newHub(t)
+	d, id, tok := pairDevice(t, h, url)
+
+	// A call is sent; before answering, the device comes back on a new
+	// socket (the old one is half-open) and resends its answer there.
+	var out map[string]int
+	errc := make(chan error, 1)
+	go func() { errc <- h.Call(context.Background(), id, "snapshot", nil, &out) }()
+	req := d.next(t, TypeReq)
+	d2 := dial(t, url)
+	d2.send(t, Message{Type: TypeHello, Token: tok, Kind: KindChrome})
+	d2.next(t, TypeWelcome)
+	d2.send(t, Message{Type: TypeRes, ID: req.ID, Result: json.RawMessage(`{"n":3}`)})
+	select {
+	case err := <-errc:
+		if err != nil || out["n"] != 3 {
+			t.Fatalf("resent reply: %v %v", out, err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("resent reply not accepted")
+	}
+
+	// New calls go to the new socket.
+	go func() {
+		m := d2.next(t, TypeReq)
+		d2.send(t, Message{Type: TypeRes, ID: m.ID, Result: json.RawMessage(`{"n":4}`)})
+	}()
+	if err := h.Call(context.Background(), id, "x", nil, &out); err != nil || out["n"] != 4 {
+		t.Fatalf("call on new socket: %v %v", out, err)
+	}
+
+	// A late reply for a call that already ended is dropped, not misrouted.
+	if h.deliver(id, Message{Type: TypeRes, ID: req.ID}) {
+		t.Fatal("late reply for an ended call was accepted")
+	}
+	h.mu.Lock()
+	n := len(h.calls)
+	h.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("%d calls left pending", n)
 	}
 }

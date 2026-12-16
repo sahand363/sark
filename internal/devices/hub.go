@@ -24,11 +24,18 @@ const (
 	authTimeout  = 15 * time.Second // first frame (hello / pair) must arrive by then
 	readIdle     = 90 * time.Second // devices ping every ~20 s
 	pingEvery    = 30 * time.Second
-	maxFrame     = 32 << 20 // screenshots
+	maxFrame     = 32 << 20 // one message (screenshots); Chrome sends it in ~64 KB frames
 	callTimeout  = 60 * time.Second
 	touchEvery   = time.Minute
 	maxNameRunes = 60
+	// replyGrace is how long calls sent on a socket that the same device
+	// replaced stay open: the extension resends an answer it could not send
+	// once it is connected again.
+	replyGrace = 15 * time.Second
 )
+
+// DroppedMessage is the error for calls cut off by a lost connection.
+const DroppedMessage = "PC connection dropped; it reconnects by itself, try again in a few seconds"
 
 // Hub tracks the connected devices and relays requests to them.
 type Hub struct {
@@ -43,11 +50,21 @@ type Hub struct {
 
 	mu    sync.Mutex
 	conns map[int64]*Conn
+	calls map[string]*call // pending calls by id, across reconnects
+	next  atomic.Int64
+}
+
+// call is one request waiting for its answer. It belongs to the device, not
+// to the socket: after a reconnect the answer may arrive on the new socket.
+type call struct {
+	dev  int64
+	conn *Conn // socket the request went out on
+	ch   chan Message
 }
 
 // NewHub returns an empty hub.
 func NewHub(st *store.Store) *Hub {
-	return &Hub{st: st, Pair: NewPairing(), conns: map[int64]*Conn{}}
+	return &Hub{st: st, Pair: NewPairing(), conns: map[int64]*Conn{}, calls: map[string]*call{}}
 }
 
 // Conn is one connected device.
@@ -57,9 +74,7 @@ type Conn struct {
 	ws        *websocket.Conn
 	wmu       sync.Mutex
 	mu        sync.Mutex
-	pending   map[string]chan Message
 	state     json.RawMessage
-	next      atomic.Int64
 	done      chan struct{}
 	closeOnce sync.Once
 	Remote    string
@@ -87,6 +102,14 @@ func (h *Hub) Status(id int64) Status {
 	return Status{Online: true, Since: c.Since.Unix(), Remote: c.Remote, State: c.state}
 }
 
+// DeviceVersion is the software version a connected device reported ("" when offline).
+func (h *Hub) DeviceVersion(id int64) string {
+	if c := h.conn(id); c != nil {
+		return c.Device.Version
+	}
+	return ""
+}
+
 // Online reports whether a device is connected.
 func (h *Hub) Online(id int64) bool { return h.Status(id).Online }
 
@@ -97,13 +120,88 @@ func (h *Hub) conn(id int64) *Conn {
 }
 
 // Call sends a request to a device and waits for the answer. out may be nil.
-// Errors from the device come back as *Error.
+// Errors from the device come back as *Error. When the device's connection
+// drops, the call fails at once with ErrCodeDropped.
 func (h *Hub) Call(ctx context.Context, id int64, method string, params, out any) error {
 	c := h.conn(id)
 	if c == nil {
 		return errf(ErrCodeOffline, "the device is not connected")
 	}
-	return c.Call(ctx, method, params, out)
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, callTimeout)
+		defer cancel()
+	}
+	var raw json.RawMessage
+	if params != nil {
+		b, err := json.Marshal(params)
+		if err != nil {
+			return err
+		}
+		raw = b
+	}
+	cid := "s" + strconv.FormatInt(h.next.Add(1), 10)
+	cl := &call{dev: id, conn: c, ch: make(chan Message, 1)}
+	h.mu.Lock()
+	h.calls[cid] = cl
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		delete(h.calls, cid)
+		h.mu.Unlock()
+	}()
+	if err := c.send(Message{Type: TypeReq, ID: cid, Method: method, Params: raw}); err != nil {
+		return errf(ErrCodeDropped, DroppedMessage)
+	}
+	select {
+	case m := <-cl.ch:
+		if m.Error != nil {
+			return m.Error
+		}
+		if out != nil && len(m.Result) > 0 {
+			return json.Unmarshal(m.Result, out)
+		}
+		return nil
+	case <-ctx.Done():
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return errf(ErrCodeTimeout, "the device did not answer %s in time", method)
+		}
+		return ctx.Err()
+	}
+}
+
+// deliver hands an answer to its call. An answer for a call that already
+// ended (timed out, failed on a drop) or another device's call is dropped.
+func (h *Hub) deliver(dev int64, m Message) bool {
+	h.mu.Lock()
+	cl := h.calls[m.ID]
+	h.mu.Unlock()
+	if cl == nil || cl.dev != dev {
+		return false
+	}
+	select {
+	case cl.ch <- m:
+	default:
+	}
+	return true
+}
+
+// failCalls ends the pending calls sent on socket c with ErrCodeDropped.
+func (h *Hub) failCalls(c *Conn) {
+	h.mu.Lock()
+	var cs []*call
+	for _, cl := range h.calls {
+		if cl.conn == c {
+			cs = append(cs, cl)
+		}
+	}
+	h.mu.Unlock()
+	for _, cl := range cs {
+		select {
+		case cl.ch <- Message{Type: TypeRes, Error: errf(ErrCodeDropped, DroppedMessage)}:
+		default:
+		}
+	}
 }
 
 // Notify sends an event to a device (no answer).
@@ -139,53 +237,6 @@ func (h *Hub) Disconnect(id int64, reason string) {
 	if c := h.conn(id); c != nil {
 		_ = c.send(Message{Type: TypeBye, Reason: reason})
 		c.close()
-	}
-}
-
-// Call sends one request on this connection.
-func (c *Conn) Call(ctx context.Context, method string, params, out any) error {
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, callTimeout)
-		defer cancel()
-	}
-	id := "s" + strconv.FormatInt(c.next.Add(1), 10)
-	var raw json.RawMessage
-	if params != nil {
-		b, err := json.Marshal(params)
-		if err != nil {
-			return err
-		}
-		raw = b
-	}
-	ch := make(chan Message, 1)
-	c.mu.Lock()
-	c.pending[id] = ch
-	c.mu.Unlock()
-	defer func() {
-		c.mu.Lock()
-		delete(c.pending, id)
-		c.mu.Unlock()
-	}()
-	if err := c.send(Message{Type: TypeReq, ID: id, Method: method, Params: raw}); err != nil {
-		return errf(ErrCodeOffline, "the device disconnected")
-	}
-	select {
-	case m := <-ch:
-		if m.Error != nil {
-			return m.Error
-		}
-		if out != nil && len(m.Result) > 0 {
-			return json.Unmarshal(m.Result, out)
-		}
-		return nil
-	case <-c.done:
-		return errf(ErrCodeOffline, "the device disconnected")
-	case <-ctx.Done():
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return errf(ErrCodeTimeout, "the device did not answer %s in time", method)
-		}
-		return ctx.Err()
 	}
 }
 
@@ -240,12 +291,48 @@ func cleanName(s string) string {
 	return s
 }
 
-func receive(ws *websocket.Conn, m *Message) error {
-	var raw []byte
-	if err := websocket.Message.Receive(ws, &raw); err != nil {
-		return err
+// msgReader reads JSON messages from a device socket. Chrome splits a
+// WebSocket message larger than ~64 KB into several frames; websocket.Message
+// reads only one frame, so every larger answer (a page's accessibility tree,
+// a screenshot) arrived cut, failed to parse, was dropped, and the call timed
+// out ("the device did not answer in time"). Conn.Read joins frames, and a
+// JSON decoder finds where each message ends.
+type msgReader struct {
+	ws  *websocket.Conn
+	cr  *countReader
+	dec *json.Decoder
+}
+
+func newMsgReader(ws *websocket.Conn, max int64) *msgReader {
+	cr := &countReader{r: ws, max: max}
+	return &msgReader{ws: ws, cr: cr, dec: json.NewDecoder(cr)}
+}
+
+// next reads one message, waiting at most idle for it.
+func (r *msgReader) next(m *Message, idle time.Duration) error {
+	_ = r.ws.SetReadDeadline(time.Now().Add(idle))
+	r.cr.n = 0
+	return r.dec.Decode(m)
+}
+
+var errTooLarge = errors.New("device message too large")
+
+// countReader fails once a message would pass max bytes.
+type countReader struct {
+	r      interface{ Read([]byte) (int, error) }
+	n, max int64
+}
+
+func (c *countReader) Read(p []byte) (int, error) {
+	if c.n >= c.max {
+		return 0, errTooLarge
 	}
-	return json.Unmarshal(raw, m)
+	if int64(len(p)) > c.max-c.n {
+		p = p[:c.max-c.n]
+	}
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
 }
 
 func sendRaw(ws *websocket.Conn, m Message) {
@@ -259,9 +346,9 @@ func (h *Hub) serve(ws *websocket.Conn) {
 	ws.MaxPayloadBytes = maxFrame
 	r := ws.Request()
 	ip := remoteIP(r)
-	_ = ws.SetReadDeadline(time.Now().Add(authTimeout))
+	rd := newMsgReader(ws, maxFrame)
 	var first Message
-	if err := receive(ws, &first); err != nil {
+	if err := rd.next(&first, authTimeout); err != nil {
 		return
 	}
 	var dev store.Device
@@ -303,7 +390,7 @@ func (h *Hub) serve(ws *websocket.Conn) {
 		return
 	}
 
-	c := &Conn{hub: h, Device: dev, ws: ws, pending: map[string]chan Message{}, done: make(chan struct{}), Remote: ip, Since: time.Now(), state: first.State}
+	c := &Conn{hub: h, Device: dev, ws: ws, done: make(chan struct{}), Remote: ip, Since: time.Now(), state: first.State}
 	h.mu.Lock()
 	old := h.conns[dev.ID]
 	h.conns[dev.ID] = c
@@ -314,11 +401,19 @@ func (h *Hub) serve(ws *websocket.Conn) {
 	}
 	defer func() {
 		h.mu.Lock()
-		if h.conns[dev.ID] == c {
+		replaced := h.conns[dev.ID] != c
+		if !replaced {
 			delete(h.conns, dev.ID)
 		}
 		h.mu.Unlock()
 		c.close()
+		if replaced {
+			// The device is back on a new socket and resends answers it
+			// could not send there; give them a moment, then fail the rest.
+			time.AfterFunc(replyGrace, func() { h.failCalls(c) })
+		} else {
+			h.failCalls(c)
+		}
 		_ = h.st.TouchDevice(dev.ID, "", nil)
 		if h.OnEvent != nil {
 			h.OnEvent(dev.ID, "disconnected", nil)
@@ -355,26 +450,16 @@ func (h *Hub) serve(ws *websocket.Conn) {
 		}
 	}()
 	for {
-		_ = ws.SetReadDeadline(time.Now().Add(readIdle))
 		var m Message
-		if err := receive(ws, &m); err != nil {
-			var se *json.SyntaxError
-			if errors.As(err, &se) {
-				continue
+		if err := rd.next(&m, readIdle); err != nil {
+			if errors.Is(err, errTooLarge) {
+				log.Printf("devices: %s sent a message over %d MB; closing", c, maxFrame>>20)
 			}
-			return
+			return // a broken stream cannot be resynchronised
 		}
 		switch m.Type {
 		case TypeRes:
-			c.mu.Lock()
-			ch := c.pending[m.ID]
-			c.mu.Unlock()
-			if ch != nil {
-				select {
-				case ch <- m:
-				default:
-				}
-			}
+			h.deliver(dev.ID, m)
 		case TypePing:
 			_ = c.send(Message{Type: TypePong})
 		case TypePong:
