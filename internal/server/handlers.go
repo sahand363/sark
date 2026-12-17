@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/sahand363/sark/internal/provprice"
 	"net/http"
 	"os"
 	"os/user"
@@ -18,6 +17,10 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/sahand363/sark/internal/devices"
+	"github.com/sahand363/sark/internal/node"
+	"github.com/sahand363/sark/internal/provprice"
 
 	"github.com/sahand363/sark/internal/agent"
 	"github.com/sahand363/sark/internal/app"
@@ -143,8 +146,25 @@ func (s *Server) saveProvider(w http.ResponseWriter, r *http.Request) {
 	}
 	switch in.Kind {
 	case llm.KindAnthropic, llm.KindOpenAI, llm.KindOpenAICompat, llm.KindGemini:
+	case llm.KindPCNode:
+		id, err := node.ParseRef(in.BaseURL)
+		if err != nil {
+			httpError(w, 400, err.Error())
+			return
+		}
+		if d, err := s.st.GetDevice(id); err != nil || d.Kind != devices.KindNode {
+			httpError(w, 400, "pick a paired PC (sark desktop) for this provider")
+			return
+		}
+		in.APIKey, in.ClearKey = "", true // the PC's local server takes no key from here
+	case llm.KindOnline: // desktop: a provider of the online panel, used through it
+		if s.node == nil || !strings.HasPrefix(in.BaseURL, "server:") {
+			httpError(w, 400, "online-server providers come from the sync with the online panel")
+			return
+		}
+		in.APIKey, in.ClearKey = "", true
 	default:
-		httpError(w, 400, "kind must be anthropic, openai, gemini or openai_compat")
+		httpError(w, 400, "kind must be anthropic, openai, gemini, openai_compat or pc_node")
 		return
 	}
 	if trim(in.Name) == "" {
@@ -619,7 +639,7 @@ func (s *Server) previewModels(w http.ResponseWriter, r *http.Request) {
 			pc.APIKey = saved.APIKey
 		}
 	}
-	if pc.Kind == llm.KindOpenAICompat && pc.BaseURL == "" {
+	if (pc.Kind == llm.KindOpenAICompat || pc.Kind == llm.KindPCNode) && pc.BaseURL == "" {
 		writeJSON(w, map[string]any{"ok": false, "error": "base URL is required"})
 		return
 	}

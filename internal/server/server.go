@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -22,9 +23,11 @@ import (
 	"github.com/sahand363/sark/internal/agent"
 	"github.com/sahand363/sark/internal/app"
 	"github.com/sahand363/sark/internal/config"
+	"github.com/sahand363/sark/internal/node"
 	"github.com/sahand363/sark/internal/pbot"
 	"github.com/sahand363/sark/internal/secret"
 	"github.com/sahand363/sark/internal/store"
+	"github.com/sahand363/sark/internal/syncer"
 	"github.com/sahand363/sark/internal/tg"
 	"github.com/sahand363/sark/web"
 )
@@ -46,6 +49,11 @@ type Server struct {
 	lim   *limiter
 	setup setupState // exit-proxy setup download token
 
+	opt  Options
+	node *node.Client   // desktop mode: link to the online panel
+	sync *syncer.Server // answers paired PCs (sync, online models)
+	eng  *syncer.Engine // desktop mode: sync with the online panel
+
 	certMu  sync.Mutex
 	cert    *tls.Certificate
 	certMod time.Time
@@ -54,7 +62,10 @@ type Server struct {
 func cookieName() string { return app.Name + "_session" }
 
 // Run starts the server and blocks until ctx is done.
-func Run(ctx context.Context) error {
+func Run(ctx context.Context) error { return RunWith(ctx, Options{}) }
+
+// RunWith is Run with options (desktop mode).
+func RunWith(ctx context.Context, opt Options) error {
 	cfg, err := config.Load()
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -81,7 +92,11 @@ func Run(ctx context.Context) error {
 	st.PruneSessions()
 	ensureDefaultWorkspace(st, cfg)
 
-	s := &Server{cfg: cfg, st: st, box: box, ag: agent.New(st, box), lim: newLimiter()}
+	s := &Server{cfg: cfg, st: st, box: box, ag: agent.New(st, box), lim: newLimiter(), opt: opt}
+	s.initSyncServer()
+	if opt.Desktop {
+		s.startNode(ctx)
+	}
 	s.ag.RecoverInboxes()
 	s.fxFetcher().Current() // starts fetching the USD→Toman rate in the background
 	s.tg = tg.New(st, box, s.ag)
@@ -104,15 +119,30 @@ func Run(ctx context.Context) error {
 	if useTLS {
 		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: s.getCert}
 	}
+	ln, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		return err
+	}
 	errc := make(chan error, 1)
 	go func() {
 		log.Printf("%s %s listening on %s (tls=%v)", app.Name, app.Version, srv.Addr, useTLS)
 		if useTLS {
-			errc <- srv.ListenAndServeTLS("", "")
+			errc <- srv.ServeTLS(ln, "", "")
 		} else {
-			errc <- srv.ListenAndServe()
+			errc <- srv.Serve(ln)
 		}
 	}()
+	if opt.Ready != nil {
+		host := cfg.Bind
+		if host == "" || host == "0.0.0.0" || host == "::" {
+			host = "127.0.0.1"
+		}
+		scheme := "http"
+		if useTLS {
+			scheme = "https"
+		}
+		opt.Ready(scheme + "://" + net.JoinHostPort(host, fmt.Sprint(cfg.Port)))
+	}
 	select {
 	case err := <-errc:
 		return err
@@ -220,6 +250,9 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/login", s.handleLogin)
 	mux.HandleFunc("POST /api/logout", s.handleLogout)
 	mux.Handle("GET /api/devices/ws", s.ag.Devices.Handler()) // device token or pairing code, no panel login
+	if s.opt.Desktop {
+		mux.HandleFunc("GET /desktop/open", s.desktopOpen) // desktop key, loopback only
+	}
 
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/me", s.handleMe)
@@ -299,6 +332,15 @@ func (s *Server) routes() http.Handler {
 	api.HandleFunc("POST /api/persona/stickers/clear", s.personaClearStickers)
 	api.HandleFunc("DELETE /api/persona/users/{id}", s.personaDelete)
 	api.HandleFunc("POST /api/projects/{id}/github-test", s.testProjectGitHub)
+	if s.opt.Desktop {
+		api.HandleFunc("GET /api/node", s.getNode)
+		api.HandleFunc("PUT /api/node", s.putNode)
+		api.HandleFunc("POST /api/node/pair", s.pairNode)
+		api.HandleFunc("POST /api/node/unpair", s.unpairNode)
+		api.HandleFunc("GET /api/sync", s.getSync)
+		api.HandleFunc("PUT /api/sync", s.putSync)
+		api.HandleFunc("POST /api/sync/now", s.syncNow)
+	}
 	mux.Handle("/api/", s.requireAuth(api))
 	return securityHeaders(mux)
 }
@@ -366,16 +408,30 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.lim.reset(ip)
+	if err := s.newSession(w, r); err != nil {
+		httpError(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+func (s *Server) newSession(w http.ResponseWriter, r *http.Request) error {
 	b := make([]byte, 32)
 	_, _ = rand.Read(b)
 	tok := hex.EncodeToString(b)
 	if err := s.st.CreateSession(hashToken(tok), sessionTTL); err != nil {
-		httpError(w, 500, err.Error())
-		return
+		return err
 	}
+	same := http.SameSiteStrictMode
+	if s.opt.Desktop {
+		same = http.SameSiteLaxMode
+	}
+	// Desktop: Lax (not Strict) so the desktop link opened from the tray keeps the
+	// cookie on its redirect; every state-changing call still needs the
+	// CSRF header.
 	http.SetCookie(w, &http.Cookie{Name: cookieName(), Value: tok, Path: "/", HttpOnly: true,
-		Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL.Seconds())})
-	writeJSON(w, map[string]any{"ok": true})
+		Secure: r.TLS != nil, SameSite: same, MaxAge: int(sessionTTL.Seconds())})
+	return nil
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -388,7 +444,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"user": s.config().AdminUser, "name": app.Name, "version": app.Version,
-		"sandbox": agent.SandboxAvailable(), "sandbox_warning": agent.SandboxWarning()})
+		"sandbox": agent.SandboxAvailable(), "sandbox_warning": agent.SandboxWarning(), "desktop": s.opt.Desktop, "os": runtime.GOOS})
 }
 
 // limiter: exponential lockout per IP after repeated failures.

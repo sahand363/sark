@@ -11,6 +11,7 @@ import (
 	"github.com/sahand363/sark/internal/browser"
 	"github.com/sahand363/sark/internal/devices"
 	"github.com/sahand363/sark/internal/store"
+	"github.com/sahand363/sark/internal/syncer"
 	"github.com/sahand363/sark/internal/webtool"
 )
 
@@ -20,6 +21,7 @@ import (
 type deviceView struct {
 	store.Device
 	devices.Status
+	Sync *syncer.DevSync `json:"sync,omitempty"` // PCs: last sync, online models used
 }
 
 func (s *Server) deviceViews() ([]deviceView, error) {
@@ -29,7 +31,13 @@ func (s *Server) deviceViews() ([]deviceView, error) {
 	}
 	out := make([]deviceView, 0, len(ds))
 	for _, d := range ds {
-		out = append(out, deviceView{Device: d, Status: s.ag.Devices.Status(d.ID)})
+		v := deviceView{Device: d, Status: s.ag.Devices.Status(d.ID)}
+		if d.Kind == devices.KindNode && s.sync != nil {
+			if ds := s.sync.DeviceSync(d.ID); ds.At != 0 || ds.Calls != 0 {
+				v.Sync = &ds
+			}
+		}
+		out = append(out, v)
 	}
 	return out, nil
 }

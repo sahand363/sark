@@ -14,10 +14,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
+	"github.com/sahand363/sark/internal/procx"
 	"golang.org/x/net/websocket"
 )
 
@@ -193,12 +193,12 @@ func Session(ctx context.Context, rawURL, device string, actions []Action, shot 
 	if v := os.Getenv("LD_LIBRARY_PATH"); v != "" {
 		cmd.Env = append(cmd.Env, "LD_LIBRARY_PATH="+v)
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	procx.Group(cmd)
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
 	defer func() {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = procx.Kill(cmd.Process.Pid)
 		_ = cmd.Wait()
 	}()
 	// DevToolsActivePort: first line is the port.

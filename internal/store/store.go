@@ -96,6 +96,10 @@ func Open(dir string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
+	if err := st.initSync(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate sync: %w", err)
+	}
 	return st, nil
 }
 
