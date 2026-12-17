@@ -10,14 +10,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/sahand363/sark/internal/app"
 	"github.com/sahand363/sark/internal/llm"
+	"github.com/sahand363/sark/internal/procx"
 )
 
 const maxToolOutput = 30000
@@ -26,6 +27,10 @@ func schema(s string) json.RawMessage { return json.RawMessage(s) }
 
 // ToolDefs returns the tool list given to the model.
 func ToolDefs(haveServers bool) []llm.ToolDef {
+	shellDesc := "Run a shell command (/bin/sh -c) on the host as a restricted user, confined to the allowed directories. Returns stdout, stderr and exit code. Long-running commands are allowed up to the timeout."
+	if runtime.GOOS == "windows" {
+		shellDesc = "Run a command with cmd.exe /C on this Windows PC, starting in an allowed directory (use powershell -NoProfile -Command \"...\" for PowerShell). Not sandboxed: the user approves each command. Returns stdout, stderr and exit code."
+	}
 	defs := []llm.ToolDef{
 		{Name: "read_file", Description: "Read a text file on the host (inside allowed directories). Returns lines prefixed with line numbers. Use offset/limit for large files.",
 			Schema: schema(`{"type":"object","properties":{"path":{"type":"string","description":"Absolute path, or relative to the working directory"},"offset":{"type":"integer","description":"1-based first line"},"limit":{"type":"integer","description":"Max lines (default 2000)"}},"required":["path"]}`)},
@@ -35,7 +40,7 @@ func ToolDefs(haveServers bool) []llm.ToolDef {
 			Schema: schema(`{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"]}`)},
 		{Name: "list_dir", Description: "List a directory on the host. depth 1-3 (default 1).",
 			Schema: schema(`{"type":"object","properties":{"path":{"type":"string"},"depth":{"type":"integer"}},"required":["path"]}`)},
-		{Name: "shell", Description: "Run a shell command (/bin/sh -c) on the host as a restricted user, confined to the allowed directories. Returns stdout, stderr and exit code. Long-running commands are allowed up to the timeout.",
+		{Name: "shell", Description: shellDesc,
 			Schema: schema(`{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string","description":"Working directory (must be inside an allowed directory)"},"timeout_sec":{"type":"integer"},"background":{"type":"boolean","description":"Start it in the background and return at once with a job id (for dev servers, watchers, long builds). Read its output with job_output."}},"required":["command"]}`)},
 		{Name: "grep", Description: "Search file contents on the host with a regular expression (Go RE2 syntax). Skips .git, node_modules, vendor, build output and binary files. Returns path:line: text. Much cheaper than shell grep.",
 			Schema: schema(`{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string","description":"Directory or file (default: working directory)"},"include":{"type":"string","description":"Only files whose name matches this glob, e.g. *.go"},"ignore_case":{"type":"boolean"},"max_results":{"type":"integer","description":"Default 100"}},"required":["pattern"]}`)},
@@ -164,6 +169,9 @@ func newConfine(allowed []string, workdir string) *confine {
 func within(p, dir string) bool {
 	if dir == "/" {
 		return true
+	}
+	if runtime.GOOS == "windows" { // NTFS paths are case-insensitive; "C:\\" ends in a separator
+		p, dir = strings.ToLower(p), strings.ToLower(strings.TrimRight(dir, `\`))
 	}
 	return p == dir || strings.HasPrefix(p, dir+string(filepath.Separator))
 }
@@ -398,6 +406,12 @@ func SandboxWarning() string {
 	if SandboxAvailable() {
 		return ""
 	}
+	if runtime.GOOS == "windows" {
+		if UnsandboxedOverride() {
+			return ""
+		}
+		return "Windows has no sandbox for the agent's shell commands (cmd.exe), so every shell command needs your approval."
+	}
 	if UnsandboxedOverride() {
 		return "Sandbox unavailable (bubblewrap missing or blocked, e.g. by Ubuntu 24.04's AppArmor user-namespace restriction). Shell commands run UNSANDBOXED and can read the encryption key and the database; per-command approval was turned off with " + strings.ToUpper(app.Name) + "_ALLOW_UNSANDBOXED=1."
 	}
@@ -477,17 +491,24 @@ func shellCmd(ctx context.Context, c *confine, cwd, command string) (*exec.Cmd, 
 			"--chdir", cwd, "--", "/bin/sh", "-c", command)
 		cmd = exec.CommandContext(ctx, "bwrap", a...)
 	} else {
-		cmd = exec.CommandContext(ctx, "/bin/sh", "-c", command)
+		name, args := procx.Shell(command, false)
+		cmd = exec.CommandContext(ctx, name, args...)
 		cmd.Dir = cwd
 	}
-	cmd.Env = []string{
-		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-		"HOME=" + cwd, "LANG=C.UTF-8", "TERM=dumb", "NO_COLOR=1", "GIT_TERMINAL_PROMPT=0", "DEBIAN_FRONTEND=noninteractive",
+	if runtime.GOOS == "windows" {
+		// cmd.exe needs SystemRoot, PATHEXT, COMSPEC etc.; keep the user's
+		// environment and add the quiet flags (no sandbox on Windows).
+		cmd.Env = append(os.Environ(), "NO_COLOR=1", "GIT_TERMINAL_PROMPT=0")
+	} else {
+		cmd.Env = []string{
+			"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+			"HOME=" + cwd, "LANG=C.UTF-8", "TERM=dumb", "NO_COLOR=1", "GIT_TERMINAL_PROMPT=0", "DEBIAN_FRONTEND=noninteractive",
+		}
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	procx.Group(cmd)
 	cmd.Cancel = func() error {
 		if cmd.Process != nil {
-			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			return procx.Kill(cmd.Process.Pid)
 		}
 		return nil
 	}

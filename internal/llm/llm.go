@@ -23,7 +23,49 @@ const (
 	KindOpenAI       = "openai"
 	KindOpenAICompat = "openai_compat"
 	KindGemini       = "gemini"
+	// KindPCNode is an OpenAI-compatible server on the user's own PC (LM
+	// Studio, Ollama...) reached through a paired sark node over the device
+	// relay. BaseURL holds "device:<id>"; NodeTransport carries the HTTP.
+	KindPCNode = "pc_node"
+	// KindOnline is one of the online panel's providers used from sark
+	// desktop through the node link (since 0.4.0): BaseURL holds
+	// "server:<provider uuid>"; the server calls the model with its own key
+	// and accounts the cost. Served by Online.
+	KindOnline = "online"
 )
+
+// OnlineHooks serve KindOnline providers (set by sark desktop).
+type OnlineHooks struct {
+	Models func(ctx context.Context, p ProviderConfig) ([]ModelInfo, error)
+	// Stream calls onText for text and activity for every sign of life.
+	Stream func(ctx context.Context, p ProviderConfig, req Request, onText func(string), activity func()) (*Response, error)
+}
+
+// Online is nil outside sark desktop.
+var Online *OnlineHooks
+
+// NodeBase is the URL the OpenAI code builds requests against for KindPCNode;
+// NodeTransport only uses its path.
+const NodeBase = "http://pc-node/v1"
+
+// NodeTransport returns the HTTP transport for a KindPCNode provider whose
+// BaseURL is ref ("device:<id>"). Set by the agent at startup.
+var NodeTransport func(ref string) (http.RoundTripper, error)
+
+// client returns the HTTP client for p.
+func (p ProviderConfig) client() (*http.Client, error) {
+	if p.Kind != KindPCNode {
+		return httpClient, nil
+	}
+	if NodeTransport == nil {
+		return nil, errors.New("PC node providers are not available here")
+	}
+	rt, err := NodeTransport(p.BaseURL)
+	if err != nil {
+		return nil, err
+	}
+	return &http.Client{Transport: rt}, nil
+}
 
 // ToolCall is a model's request to run a tool.
 type ToolCall struct {
@@ -119,6 +161,9 @@ type Response struct {
 	StopReason  string          `json:"stop_reason"`
 	RawRequest  json.RawMessage `json:"-"`
 	RawResponse json.RawMessage `json:"-"`
+	// CostUSD, when set, is the cost the provider side already computed
+	// (online providers: the server prices the call with its own table).
+	CostUSD *float64 `json:"cost_usd,omitempty"`
 }
 
 // ProviderConfig is what's needed to reach a provider.
@@ -142,6 +187,9 @@ func DefaultBaseURL(kind string) string {
 }
 
 func (p ProviderConfig) base() string {
+	if p.Kind == KindPCNode {
+		return NodeBase
+	}
 	b := strings.TrimRight(p.BaseURL, "/")
 	if b == "" {
 		b = DefaultBaseURL(p.Kind)
@@ -190,8 +238,17 @@ func stream(ctx context.Context, p ProviderConfig, req Request, onText func(stri
 	switch p.Kind {
 	case KindAnthropic:
 		return streamAnthropic(ctx, p, req, onText)
-	case KindOpenAI, KindOpenAICompat, KindGemini:
+	case KindOpenAI, KindOpenAICompat, KindGemini, KindPCNode:
 		return streamOpenAI(ctx, p, req, onText)
+	case KindOnline:
+		if Online == nil || Online.Stream == nil {
+			return nil, errors.New("online-server models work only in sark desktop paired with the online panel")
+		}
+		act := func() {}
+		if fn, ok := ctx.Value(activityKey{}).(func()); ok {
+			act = fn
+		}
+		return Online.Stream(ctx, p, req, onText, act)
 	}
 	return nil, fmt.Errorf("unknown provider kind %q", p.Kind)
 }
@@ -205,7 +262,11 @@ func ListModels(ctx context.Context, p ProviderConfig) ([]string, error) {
 	return ModelIDs(infos), nil
 }
 
-func doStream(ctx context.Context, url string, hdr http.Header, body []byte) (*http.Response, error) {
+func doStream(ctx context.Context, p ProviderConfig, url string, hdr http.Header, body []byte) (*http.Response, error) {
+	cl, err := p.client()
+	if err != nil {
+		return nil, err
+	}
 	r, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -213,7 +274,7 @@ func doStream(ctx context.Context, url string, hdr http.Header, body []byte) (*h
 	r.Header = hdr
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Accept", "text/event-stream")
-	resp, err := httpClient.Do(r)
+	resp, err := cl.Do(r)
 	if err != nil {
 		return nil, err
 	}

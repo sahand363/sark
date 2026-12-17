@@ -158,7 +158,7 @@ func streamAnthropic(ctx context.Context, p ProviderConfig, req Request, onText 
 	hdr.Set("x-api-key", p.APIKey)
 	hdr.Set("anthropic-version", "2023-06-01")
 	res := &Response{RawRequest: body}
-	resp, err := doStream(ctx, p.base()+"/v1/messages", hdr, body)
+	resp, err := doStream(ctx, p, p.base()+"/v1/messages", hdr, body)
 	if err != nil {
 		return res, err
 	}

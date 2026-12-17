@@ -153,14 +153,14 @@ func streamOpenAI(ctx context.Context, p ProviderConfig, req Request, onText fun
 		return nil, err
 	}
 	res := &Response{RawRequest: body}
-	resp, err := doStream(ctx, p.base()+"/chat/completions", hdr, body)
+	resp, err := doStream(ctx, p, p.base()+"/chat/completions", hdr, body)
 	var he *HTTPError
 	if err != nil && errors.As(err, &he) && he.Status == 400 && strings.Contains(he.Body, "stream_options") {
 		// Some compatible servers reject stream_options; retry without it.
 		or.StreamOptions = nil
 		body, _ = json.Marshal(or)
 		res.RawRequest = body
-		resp, err = doStream(ctx, p.base()+"/chat/completions", hdr, body)
+		resp, err = doStream(ctx, p, p.base()+"/chat/completions", hdr, body)
 	}
 	if err != nil {
 		return res, err

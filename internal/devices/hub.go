@@ -47,6 +47,14 @@ type Hub struct {
 	Config func(d store.Device) any
 	// OnEvent is called for every event a device sends. May be nil.
 	OnEvent func(deviceID int64, event string, data json.RawMessage)
+	// Handle answers requests a device sends to the server (since 0.4.0,
+	// nodes only). Only methods in ServerMethods reach it, and only from a
+	// device that announced the method's capability. chunk sends one part
+	// of a streamed answer. May be nil (every request is unsupported).
+	Handle func(ctx context.Context, dev store.Device, method string, params json.RawMessage, chunk func(any) error) (any, error)
+	// ServerMethods maps each method a device may call to the capability
+	// it needs ("sync", "online_models").
+	ServerMethods map[string]string
 
 	mu    sync.Mutex
 	conns map[int64]*Conn
@@ -57,10 +65,16 @@ type Hub struct {
 // call is one request waiting for its answer. It belongs to the device, not
 // to the socket: after a reconnect the answer may arrive on the new socket.
 type call struct {
-	dev  int64
-	conn *Conn // socket the request went out on
-	ch   chan Message
+	dev    int64
+	conn   *Conn // socket the request went out on
+	ch     chan Message
+	stream bool          // chunks may arrive before the res; delivery waits for room
+	done   chan struct{} // closed when the caller stops waiting
+	drop   chan struct{} // closed when the socket dropped
+	once   sync.Once
 }
+
+func (cl *call) dropped() { cl.once.Do(func() { close(cl.drop) }) }
 
 // NewHub returns an empty hub.
 func NewHub(st *store.Store) *Hub {
@@ -79,7 +93,11 @@ type Conn struct {
 	closeOnce sync.Once
 	Remote    string
 	Since     time.Time
+	reqs      map[string]context.CancelFunc // requests from the device being answered
 }
+
+// maxDeviceReqs bounds the requests one device may have open at once.
+const maxDeviceReqs = 16
 
 // Status is what the panel shows about a device's connection.
 type Status struct {
@@ -140,20 +158,14 @@ func (h *Hub) Call(ctx context.Context, id int64, method string, params, out any
 		}
 		raw = b
 	}
-	cid := "s" + strconv.FormatInt(h.next.Add(1), 10)
-	cl := &call{dev: id, conn: c, ch: make(chan Message, 1)}
-	h.mu.Lock()
-	h.calls[cid] = cl
-	h.mu.Unlock()
-	defer func() {
-		h.mu.Lock()
-		delete(h.calls, cid)
-		h.mu.Unlock()
-	}()
+	cid, cl, end := h.newCall(c, id, false)
+	defer end()
 	if err := c.send(Message{Type: TypeReq, ID: cid, Method: method, Params: raw}); err != nil {
 		return errf(ErrCodeDropped, DroppedMessage)
 	}
 	select {
+	case <-cl.drop:
+		return errf(ErrCodeDropped, DroppedMessage)
 	case m := <-cl.ch:
 		if m.Error != nil {
 			return m.Error
@@ -170,6 +182,69 @@ func (h *Hub) Call(ctx context.Context, id int64, method string, params, out any
 	}
 }
 
+func (h *Hub) newCall(c *Conn, dev int64, stream bool) (string, *call, func()) {
+	cid := "s" + strconv.FormatInt(h.next.Add(1), 10)
+	n := 1
+	if stream {
+		n = 64
+	}
+	cl := &call{dev: dev, conn: c, ch: make(chan Message, n), stream: stream, done: make(chan struct{}), drop: make(chan struct{})}
+	h.mu.Lock()
+	h.calls[cid] = cl
+	h.mu.Unlock()
+	return cid, cl, func() {
+		h.mu.Lock()
+		delete(h.calls, cid)
+		h.mu.Unlock()
+		close(cl.done)
+	}
+}
+
+// CallStream sends a request whose answer arrives as any number of "chunk"
+// messages and then one "res" (kind node: http.request, shell.run). onChunk
+// runs for each chunk in order; when it fails, or ctx ends, the device gets
+// a "cancel" event for the call. There is no default deadline: the caller's
+// ctx decides. A dropped connection fails at once.
+func (h *Hub) CallStream(ctx context.Context, id int64, method string, params any, onChunk func(json.RawMessage) error) (json.RawMessage, error) {
+	c := h.conn(id)
+	if c == nil {
+		return nil, errf(ErrCodeOffline, "the device is not connected")
+	}
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return nil, err
+	}
+	cid, cl, end := h.newCall(c, id, true)
+	defer end()
+	cancel := func() {
+		_ = c.send(Message{Type: TypeEvent, Event: "cancel", Data: json.RawMessage(`{"id":"` + cid + `"}`)})
+	}
+	if err := c.send(Message{Type: TypeReq, ID: cid, Method: method, Params: raw}); err != nil {
+		return nil, errf(ErrCodeDropped, DroppedMessage)
+	}
+	for {
+		select {
+		case <-cl.drop:
+			return nil, errf(ErrCodeDropped, DroppedMessage)
+		case <-ctx.Done():
+			cancel()
+			return nil, ctx.Err()
+		case m := <-cl.ch:
+			if m.Type == TypeChunk {
+				if err := onChunk(m.Data); err != nil {
+					cancel()
+					return nil, err
+				}
+				continue
+			}
+			if m.Error != nil {
+				return nil, m.Error
+			}
+			return m.Result, nil
+		}
+	}
+}
+
 // deliver hands an answer to its call. An answer for a call that already
 // ended (timed out, failed on a drop) or another device's call is dropped.
 func (h *Hub) deliver(dev int64, m Message) bool {
@@ -177,6 +252,18 @@ func (h *Hub) deliver(dev int64, m Message) bool {
 	cl := h.calls[m.ID]
 	h.mu.Unlock()
 	if cl == nil || cl.dev != dev {
+		return false
+	}
+	if cl.stream {
+		// Keep chunks in order and never drop one: wait for room (this
+		// paces the device's socket) unless the caller has gone.
+		select {
+		case cl.ch <- m:
+		case <-cl.done:
+		}
+		return true
+	}
+	if m.Type == TypeChunk {
 		return false
 	}
 	select {
@@ -197,10 +284,7 @@ func (h *Hub) failCalls(c *Conn) {
 	}
 	h.mu.Unlock()
 	for _, cl := range cs {
-		select {
-		case cl.ch <- Message{Type: TypeRes, Error: errf(ErrCodeDropped, DroppedMessage)}:
-		default:
-		}
+		cl.dropped()
 	}
 }
 
@@ -458,12 +542,24 @@ func (h *Hub) serve(ws *websocket.Conn) {
 			return // a broken stream cannot be resynchronised
 		}
 		switch m.Type {
-		case TypeRes:
+		case TypeRes, TypeChunk:
 			h.deliver(dev.ID, m)
 		case TypePing:
 			_ = c.send(Message{Type: TypePong})
 		case TypePong:
 		case TypeEvent:
+			if m.Event == "cancel" { // the device gives up one of its own requests
+				var d struct {
+					ID string `json:"id"`
+				}
+				_ = json.Unmarshal(m.Data, &d)
+				c.mu.Lock()
+				if cancel := c.reqs[d.ID]; cancel != nil {
+					cancel()
+				}
+				c.mu.Unlock()
+				continue
+			}
 			if m.Event == "state" && len(m.Data) > 0 {
 				c.mu.Lock()
 				c.state = m.Data
@@ -472,10 +568,86 @@ func (h *Hub) serve(ws *websocket.Conn) {
 			if h.OnEvent != nil {
 				h.OnEvent(dev.ID, m.Event, m.Data)
 			}
-		case TypeReq: // devices may not call the server yet
-			_ = c.send(Message{Type: TypeRes, ID: m.ID, Error: errf(ErrCodeUnsupported, "the server does not take requests from devices (%s)", m.Method)})
+		case TypeReq:
+			h.serveReq(c, m)
 		}
 	}
+}
+
+// serveReq answers one request from a device: method on the allow-list,
+// capability announced by the device, at most maxDeviceReqs at a time.
+// The answer is res (after any chunks); the device may cancel with the
+// event "cancel" {id}; requests end when the socket closes.
+func (h *Hub) serveReq(c *Conn, m Message) {
+	need, ok := h.ServerMethods[m.Method]
+	if !ok || h.Handle == nil || c.Device.Kind != KindNode {
+		_ = c.send(Message{Type: TypeRes, ID: m.ID, Error: errf(ErrCodeUnsupported, "the server does not take %q from this device", m.Method)})
+		return
+	}
+	has := false
+	for _, x := range c.Device.Capabilities {
+		has = has || x == need
+	}
+	if !has {
+		_ = c.send(Message{Type: TypeRes, ID: m.ID, Error: errf(ErrCodeDenied, "%s needs the %q capability", m.Method, need)})
+		return
+	}
+	if m.ID == "" {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	c.mu.Lock()
+	if c.reqs == nil {
+		c.reqs = map[string]context.CancelFunc{}
+	}
+	if len(c.reqs) >= maxDeviceReqs || c.reqs[m.ID] != nil {
+		c.mu.Unlock()
+		cancel()
+		_ = c.send(Message{Type: TypeRes, ID: m.ID, Error: errf(ErrCodeFailed, "too many requests at once")})
+		return
+	}
+	c.reqs[m.ID] = cancel
+	c.mu.Unlock()
+	go func() {
+		select {
+		case <-c.done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	go func() {
+		defer func() {
+			c.mu.Lock()
+			delete(c.reqs, m.ID)
+			c.mu.Unlock()
+			cancel()
+		}()
+		res, err := h.Handle(ctx, c.Device, m.Method, m.Params, func(v any) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			b, err := json.Marshal(v)
+			if err != nil {
+				return err
+			}
+			return c.send(Message{Type: TypeChunk, ID: m.ID, Data: b})
+		})
+		out := Message{Type: TypeRes, ID: m.ID}
+		if err != nil {
+			var de *Error
+			switch {
+			case errors.As(err, &de):
+				out.Error = de
+			case ctx.Err() != nil:
+				out.Error = errf(ErrCodeStopped, "cancelled")
+			default:
+				out.Error = errf(ErrCodeFailed, "%s", err.Error())
+			}
+		} else {
+			out.Result, _ = json.Marshal(res)
+		}
+		_ = c.send(out)
+	}()
 }
 
 func clip(s string, n int) string {

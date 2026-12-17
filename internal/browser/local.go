@@ -11,11 +11,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"golang.org/x/net/websocket"
 
+	"github.com/sahand363/sark/internal/procx"
 	"github.com/sahand363/sark/internal/webtool"
 )
 
@@ -62,7 +62,7 @@ func launchLocal(ctx context.Context) (*local, error) {
 	if v := os.Getenv("LD_LIBRARY_PATH"); v != "" {
 		cmd.Env = append(cmd.Env, "LD_LIBRARY_PATH="+v)
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	procx.Group(cmd)
 	if err := cmd.Start(); err != nil {
 		pclean()
 		os.RemoveAll(prof)
@@ -136,7 +136,7 @@ func (l *local) Close() {
 		l.c.close()
 	}
 	if l.cmd != nil && l.cmd.Process != nil {
-		_ = syscall.Kill(-l.cmd.Process.Pid, syscall.SIGKILL)
+		_ = procx.Kill(l.cmd.Process.Pid)
 		_ = l.cmd.Wait()
 	}
 	if l.cleanup != nil {

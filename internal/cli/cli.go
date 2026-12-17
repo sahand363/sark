@@ -7,14 +7,16 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/sahand363/sark/internal/webtool"
 	"io"
 	"log"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/sahand363/sark/internal/webtool"
 
 	"github.com/sahand363/sark/extension"
 	"github.com/sahand363/sark/internal/app"
@@ -27,16 +29,23 @@ import (
 // Main dispatches subcommands and returns the exit code.
 func Main(args []string) int {
 	if len(args) == 0 {
-		if isRoot() {
+		if runtime.GOOS == "windows" { // double-clicked sark.exe
+			args = []string{"desktop"}
+		} else if isRoot() {
 			return runMenu()
 		}
 		usage()
 		return 0
 	}
+	if args[0] != "desktop" {
+		attachConsole()
+	}
 	var err error
 	switch args[0] {
 	case "serve":
 		err = cmdServe()
+	case "desktop":
+		err = cmdDesktop(args[1:])
 	case "menu":
 		return runMenu()
 	case "setup":
@@ -82,6 +91,7 @@ Usage:
   %[1]s                 open the admin menu (as root)
   %[1]s menu            open the admin menu
   %[1]s serve           run the web panel (used by systemd)
+  %[1]s desktop         run on your own PC: local panel, tray icon, link to an online server (default on Windows)
   %[1]s setup           first-time setup (used by the installer)
   %[1]s issue-cert      obtain a Let's Encrypt certificate
   %[1]s renew-cert      renew the certificate (--if-needed for timers)

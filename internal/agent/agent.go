@@ -8,14 +8,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/sahand363/sark/internal/provprice"
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/sahand363/sark/internal/provprice"
 
 	"github.com/sahand363/sark/internal/app"
 	"github.com/sahand363/sark/internal/browser"
@@ -39,6 +41,11 @@ type Agent struct {
 
 	// OnStart, when set, is called for every new run (Telegram follows runs with it).
 	OnStart func(*Run)
+	// BeforeRun, when set, may refuse to start a run (the chat is running
+	// on the other side of a desktop/online sync). AfterRun is called when
+	// a run ended.
+	BeforeRun func(chatID int64) error
+	AfterRun  func(chatID int64)
 
 	// Devices is the relay to the user's paired PCs (Chrome extension).
 	Devices *devices.Hub
@@ -56,6 +63,7 @@ func New(st *store.Store, box *secret.Box) *Agent {
 	a.Browsers = browser.NewManager(st, a.Devices)
 	a.Devices.OnEvent = a.Browsers.OnDeviceEvent
 	a.Browsers.Busy = func(chatID int64) bool { r := a.Get(chatID); return r != nil && !r.Finished() }
+	llm.NodeTransport = a.nodeTransport
 	a.Devices.Config = func(store.Device) any {
 		set, _ := st.GetSettings()
 		return map[string]any{"deny": set.Browser.Deny}
@@ -92,6 +100,11 @@ func (a *Agent) Start(chatID int64, text string, images ...llm.Image) error {
 // chat returns ErrBusy.
 func (a *Agent) Send(chatID int64, text string, images ...llm.Image) (queued bool, err error) {
 	hasMsg := strings.TrimSpace(text) != "" || len(images) > 0
+	if cur := a.Get(chatID); (cur == nil || cur.Finished()) && a.BeforeRun != nil {
+		if err := a.BeforeRun(chatID); err != nil {
+			return false, err
+		}
+	}
 	var r *Run
 	for r == nil {
 		a.mu.Lock()
@@ -266,6 +279,7 @@ type runEnv struct {
 	repo     *gh.Repo    // GitHub connection of the chat's project, if any
 	repoErr  string      // why the project's GitHub connection is unusable
 	turn     int64       // id of the user message this run answers (for undo snapshots)
+	approved bool        // the user approved the current tool call (or pressed Approve all)
 	run      *Run
 }
 
@@ -378,6 +392,9 @@ func (a *Agent) loop(r *Run) {
 		_ = a.st.SetChatState(r.ChatID, state)
 		r.emit("state", state)
 		r.finish(state)
+		if a.AfterRun != nil {
+			a.AfterRun(r.ChatID)
+		}
 		if len(late) > 0 {
 			a.restartWith(r.ChatID, late)
 			return
@@ -469,6 +486,9 @@ func (a *Agent) loop(r *Run) {
 		}
 		if resp != nil && (resp.Message.Content != "" || len(resp.Message.ToolCalls) > 0 || resp.Usage.OutputTokens > 0) {
 			cost := Cost(e.price, resp.Usage)
+			if resp.CostUSD != nil {
+				cost = *resp.CostUSD
+			}
 			m := &store.StoredMessage{ChatID: r.ChatID, Msg: resp.Message, Model: e.chat.Model,
 				InputTokens: resp.Usage.InputTokens, OutputTokens: resp.Usage.OutputTokens, Cost: cost}
 			if err != nil && m.Msg.Content != "" {
@@ -827,6 +847,9 @@ func (a *Agent) needsApproval(e *runEnv, tc llm.ToolCall, args map[string]any) b
 	if a.browserNeedsApproval(e, tc.Name, args) {
 		return true
 	}
+	if pcToolNames[tc.Name] {
+		return a.pcNeedsApproval(e, tc.Name, args)
+	}
 	switch tc.Name {
 	case "shell":
 		return mode == "all" || (mode == "safe" && !IsSafeCommand(str(args, "command")))
@@ -906,6 +929,7 @@ func (a *Agent) execTool(r *Run, e *runEnv, tc llm.ToolCall) (out string, isErr,
 		}
 	}()
 	forced := tc.Name == "shell" && ShellNeedsForcedApproval() // no sandbox: ask even with "Approve all"
+	e.approved = r.approveAll.Load()
 	if forced || (!r.approveAll.Load() && a.needsApproval(e, tc, args)) {
 		ev := map[string]any{"call_id": tc.ID, "name": tc.Name, "args": args}
 		if forced {
@@ -920,6 +944,7 @@ func (a *Agent) execTool(r *Run, e *runEnv, tc llm.ToolCall) (out string, isErr,
 		if !ok {
 			return "The user denied this action. Do not retry it unchanged; adjust your approach or ask the user.", true, false
 		}
+		e.approved = true
 	}
 	r.emit("tool_start", map[string]any{"call_id": tc.ID, "name": tc.Name})
 	e.run = r
@@ -939,6 +964,9 @@ func (a *Agent) runTool(ctx context.Context, e *runEnv, name string, args map[st
 	}
 	if sessionToolNames[name] {
 		return a.browserTool(ctx, e, name, args)
+	}
+	if pcToolNames[name] {
+		return a.pcTool(ctx, name, args, e.approved)
 	}
 	switch name {
 	case "read_file":
@@ -1156,7 +1184,11 @@ func (a *Agent) TargetFor(s store.Server) (sshx.Target, error) {
 
 func (a *Agent) systemPrompt(e *runEnv) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "You are %s, a coding agent with tools on a Linux server. Today is %s.\n\n", app.Name, time.Now().Format("2006-01-02"))
+	host := "a Linux server"
+	if runtime.GOOS == "windows" {
+		host = "the user's Windows PC (shell is cmd.exe; paths like C:\\Users\\...)"
+	}
+	fmt.Fprintf(&b, "You are %s, a coding agent with tools on %s. Today is %s.\n\n", app.Name, host, time.Now().Format("2006-01-02"))
 	b.WriteString("## Host environment\n")
 	if len(e.conf.allowed) == 0 {
 		b.WriteString("- No host directories are allowed yet; host file and shell tools will fail. Tell the user to add allowed directories in Settings if host work is needed.\n")
@@ -1237,6 +1269,7 @@ func (a *Agent) systemPrompt(e *runEnv) string {
 		b.WriteString("- Web tools exit through the user's other server (exit proxy) " + rule + "; pass via:\"proxy\" to force it for a site that blocks this server's IP, or via:\"direct\" to skip it. Shell commands (curl etc.) do not use it.\n")
 	}
 	b.WriteString(a.browserPrompt(e))
+	b.WriteString(pcPrompt(a.onlineNodes()))
 	if e.settings.MemoryEnabled {
 		b.WriteString("\n## Memory\nYou keep short notes about the user across chats. The user can see, edit and delete them in Settings > Memory.\n")
 		b.WriteString("- Save with memory_save durable things the user tells you or clearly prefers, as soon as you learn them (their stack, conventions, servers, how they like answers). One fact per memory. Never save secrets, passwords, keys or one-off task details.\n")
@@ -1316,6 +1349,7 @@ func (a *Agent) tools(e *runEnv) []llm.ToolDef {
 		t = append(t, ServerToolDefs()...)
 		t = append(t, AdminToolDefs()...)
 	}
+	t = append(t, PCToolDefs(a.onlineNodes())...)
 	t = append(t, MemoryToolDefs(e.settings.MemoryEnabled)...)
 	return append(t, GitHubToolDefs(e.repo != nil)...)
 }

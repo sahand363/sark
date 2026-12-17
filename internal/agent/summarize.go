@@ -82,6 +82,9 @@ func (a *Agent) summarize(r *Run, e *runEnv) error {
 		return err
 	}
 	cost := Cost(e.price, resp.Usage)
+	if resp.CostUSD != nil {
+		cost = *resp.CostUSD
+	}
 	_ = a.st.AddChatCost(e.chat.ID, cost, e.chat.LastContextTokens, resp.Usage.InputTokens, resp.Usage.OutputTokens)
 	sum := strings.TrimSpace(resp.Message.Content)
 	if sum == "" {

@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -41,6 +42,12 @@ func ListModelsDetailed(ctx context.Context, p ProviderConfig) ([]ModelInfo, err
 	if p.Kind == KindGemini {
 		return listGeminiModels(ctx, p)
 	}
+	if p.Kind == KindOnline {
+		if Online == nil || Online.Models == nil {
+			return nil, errors.New("online-server models work only in sark desktop paired with the online panel")
+		}
+		return Online.Models(ctx, p)
+	}
 	var url string
 	hdr := http.Header{}
 	switch p.Kind {
@@ -61,7 +68,11 @@ func ListModelsDetailed(ctx context.Context, p ProviderConfig) ([]ModelInfo, err
 		return nil, err
 	}
 	r.Header = hdr
-	resp, err := httpClient.Do(r)
+	cl, err := p.client()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := cl.Do(r)
 	if err != nil {
 		return nil, err
 	}

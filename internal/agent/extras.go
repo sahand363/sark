@@ -13,10 +13,10 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/sahand363/sark/internal/app"
+	"github.com/sahand363/sark/internal/procx"
 	"github.com/sahand363/sark/internal/store"
 )
 
@@ -321,11 +321,11 @@ func toolJobStop(args map[string]any) (string, error) {
 		return "", errors.New("no such job")
 	}
 	if j.running() {
-		_ = syscall.Kill(-j.pid, syscall.SIGTERM)
+		_ = procx.Term(j.pid)
 		select {
 		case <-j.done:
 		case <-time.After(3 * time.Second):
-			_ = syscall.Kill(-j.pid, syscall.SIGKILL)
+			_ = procx.Kill(j.pid)
 			<-j.done
 		}
 	}
@@ -338,7 +338,7 @@ func StopJobs() {
 	defer jobs.Unlock()
 	for _, j := range jobs.m {
 		if j.running() {
-			_ = syscall.Kill(-j.pid, syscall.SIGKILL)
+			_ = procx.Kill(j.pid)
 		}
 	}
 }

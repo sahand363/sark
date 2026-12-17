@@ -75,7 +75,11 @@ func (a *Agent) reflectMemory(chatID int64) {
 		log.Printf("memory reflect: %v", err)
 		return
 	}
-	_ = a.st.AddChatCost(chatID, Cost(e.price, resp.Usage), e.chat.LastContextTokens, resp.Usage.InputTokens, resp.Usage.OutputTokens)
+	cost := Cost(e.price, resp.Usage)
+	if resp.CostUSD != nil {
+		cost = *resp.CostUSD
+	}
+	_ = a.st.AddChatCost(chatID, cost, e.chat.LastContextTokens, resp.Usage.InputTokens, resp.Usage.OutputTokens)
 	n := applyMemoryJSON(a.st, chatID, resp.Message.Content, len(mems))
 	_ = a.st.SetKV(key, newLast)
 	if n > 0 {

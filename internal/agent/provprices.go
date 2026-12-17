@@ -49,6 +49,9 @@ func PricingURL(p store.Provider) (url string, probe bool) {
 	if p.PricingURL != "" {
 		return p.PricingURL, false
 	}
+	if p.Kind == llm.KindOnline {
+		return "", false
+	}
 	if u := provprice.AutoURL(p.BaseURL); u != "" {
 		return u, false
 	}

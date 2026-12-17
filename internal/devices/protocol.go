@@ -22,6 +22,7 @@ const (
 	TypeReq     = "req"     // either way: {id, method, params}
 	TypeRes     = "res"     // answer: {id, result} or {id, error}
 	TypeEvent   = "event"   // either way, no answer: {event, data}
+	TypeChunk   = "chunk"   // device -> server: {id, data}, part of a streamed answer before its "res"
 	TypePing    = "ping"
 	TypePong    = "pong"
 	TypeBye     = "bye" // server -> device before closing: {reason}; "revoked" means forget the token
@@ -30,7 +31,7 @@ const (
 // Device kinds.
 const (
 	KindChrome = "chrome" // the Chrome extension: capability "browser"
-	KindNode   = "node"   // reserved for the future folder helper: "files", "shell"
+	KindNode   = "node"   // sark desktop on the user's PC: "models", "files", "shell"
 )
 
 // Message is one frame on the device socket. Unused fields are omitted.
