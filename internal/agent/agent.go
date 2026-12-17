@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/sahand363/sark/internal/provprice"
 	"log"
 	"os"
 	"path/filepath"
@@ -43,6 +44,9 @@ type Agent struct {
 	Devices *devices.Hub
 	// Browsers holds each chat's persistent browser session.
 	Browsers *browser.Manager
+
+	pricesOnce sync.Once
+	prices     *provprice.Cache // providers' published price lists
 }
 
 // New creates the agent manager.
@@ -306,7 +310,9 @@ func (a *Agent) env(chatID int64) (*runEnv, error) {
 		return nil, fmt.Errorf("decrypt API key: %w", err)
 	}
 	e.pc = llm.ProviderConfig{Kind: prov.Kind, BaseURL: prov.BaseURL, APIKey: key}
-	e.price, e.priced = LookupPrice(e.settings.Pricing, model)
+	pctx, pcancel := context.WithTimeout(context.Background(), 15*time.Second)
+	e.price, _, e.priced = a.PriceFor(pctx, prov, e.settings.Pricing, model)
+	pcancel()
 	if e.price.Context <= 0 {
 		e.price.Context = 128000
 	}

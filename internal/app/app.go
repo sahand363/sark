@@ -14,7 +14,7 @@ var (
 	Repo = "sahand363/sark"
 	// Version is injected at build time by the release workflow; this default
 	// names source builds.
-	Version = "v0.3.5"
+	Version = "v0.3.6"
 )
 
 // ConfigDir returns /etc/<name>, or $<NAME>_CONFIG_DIR when set (dev use).

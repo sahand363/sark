@@ -133,6 +133,9 @@ func (s *Store) migrate() error {
 	if _, err := s.addColumn("servers", "full_access", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
+	if _, err := s.addColumn("providers", "pricing_url", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
 	if _, err := s.addColumn("chats", "tokens_out", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
@@ -388,11 +391,12 @@ type Provider struct {
 	APIKeyEnc    string `json:"-"`
 	HasKey       bool   `json:"has_key"`
 	DefaultModel string `json:"default_model"`
+	PricingURL   string `json:"pricing_url"` // optional public price list (e.g. AiPrime /public/models)
 }
 
 // ListProviders returns all providers.
 func (s *Store) ListProviders() ([]Provider, error) {
-	rows, err := s.db.Query(`SELECT id,name,kind,base_url,api_key_enc,default_model FROM providers ORDER BY id`)
+	rows, err := s.db.Query(`SELECT id,name,kind,base_url,api_key_enc,default_model,pricing_url FROM providers ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -400,7 +404,7 @@ func (s *Store) ListProviders() ([]Provider, error) {
 	out := []Provider{}
 	for rows.Next() {
 		var p Provider
-		if err := rows.Scan(&p.ID, &p.Name, &p.Kind, &p.BaseURL, &p.APIKeyEnc, &p.DefaultModel); err != nil {
+		if err := rows.Scan(&p.ID, &p.Name, &p.Kind, &p.BaseURL, &p.APIKeyEnc, &p.DefaultModel, &p.PricingURL); err != nil {
 			return nil, err
 		}
 		p.HasKey = p.APIKeyEnc != ""
@@ -412,8 +416,8 @@ func (s *Store) ListProviders() ([]Provider, error) {
 // GetProvider loads one provider.
 func (s *Store) GetProvider(id int64) (Provider, error) {
 	var p Provider
-	err := s.db.QueryRow(`SELECT id,name,kind,base_url,api_key_enc,default_model FROM providers WHERE id=?`, id).
-		Scan(&p.ID, &p.Name, &p.Kind, &p.BaseURL, &p.APIKeyEnc, &p.DefaultModel)
+	err := s.db.QueryRow(`SELECT id,name,kind,base_url,api_key_enc,default_model,pricing_url FROM providers WHERE id=?`, id).
+		Scan(&p.ID, &p.Name, &p.Kind, &p.BaseURL, &p.APIKeyEnc, &p.DefaultModel, &p.PricingURL)
 	if errors.Is(err, sql.ErrNoRows) {
 		return p, ErrNotFound
 	}
@@ -424,16 +428,16 @@ func (s *Store) GetProvider(id int64) (Provider, error) {
 // SaveProvider inserts or updates (ID==0 inserts).
 func (s *Store) SaveProvider(p *Provider) error {
 	if p.ID == 0 {
-		r, err := s.db.Exec(`INSERT INTO providers(name,kind,base_url,api_key_enc,default_model,created) VALUES(?,?,?,?,?,?)`,
-			p.Name, p.Kind, p.BaseURL, p.APIKeyEnc, p.DefaultModel, now())
+		r, err := s.db.Exec(`INSERT INTO providers(name,kind,base_url,api_key_enc,default_model,pricing_url,created) VALUES(?,?,?,?,?,?,?)`,
+			p.Name, p.Kind, p.BaseURL, p.APIKeyEnc, p.DefaultModel, p.PricingURL, now())
 		if err != nil {
 			return err
 		}
 		p.ID, _ = r.LastInsertId()
 		return nil
 	}
-	_, err := s.db.Exec(`UPDATE providers SET name=?,kind=?,base_url=?,api_key_enc=?,default_model=? WHERE id=?`,
-		p.Name, p.Kind, p.BaseURL, p.APIKeyEnc, p.DefaultModel, p.ID)
+	_, err := s.db.Exec(`UPDATE providers SET name=?,kind=?,base_url=?,api_key_enc=?,default_model=?,pricing_url=? WHERE id=?`,
+		p.Name, p.Kind, p.BaseURL, p.APIKeyEnc, p.DefaultModel, p.PricingURL, p.ID)
 	return err
 }
 

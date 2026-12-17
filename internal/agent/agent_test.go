@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/sahand363/sark/internal/llm"
+	"github.com/sahand363/sark/internal/provprice"
 	"github.com/sahand363/sark/internal/store"
 )
 
@@ -69,5 +70,49 @@ func TestLookupPrice(t *testing.T) {
 	}
 	if _, ok := LookupPrice(p, "llama3:8b"); ok {
 		t.Error("unexpected price for llama")
+	}
+}
+
+func TestResolvePriceProviderList(t *testing.T) {
+	l, err := provprice.Parse([]byte(`{"fx_toman_per_usd":294000,"data":[
+{"id":"gpt-4o","context_window":0,"usd_per_1m":{"input":1,"output":4}},
+{"id":"glm-5.3-flash","context_window":1048576,"usd_per_1m":{"input":0.075543,"output":0.279788,"cached_input":0.016788},"busy_max_usd_per_1m":{"input":0.13,"output":0.5}},
+{"id":"my-model","context_window":32000,"usd_per_1m":{"input":9,"output":9}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pricing := store.DefaultPricing()
+	pricing["my-model"] = store.Price{Input: 0.5, Output: 1, Context: 64000}
+	// list beats the pricing table, even an untouched built-in exact entry; context from the list or the table
+	pr, from, ok := ResolvePrice(pricing, l, "gpt-4o")
+	if !ok || from != PriceURL || pr.Input != 1 || pr.Output != 4 || pr.Context != 128000 {
+		t.Fatalf("gpt-4o: %+v %s", pr, from)
+	}
+	// normal (not peak) price and the real window
+	pr, from, _ = ResolvePrice(pricing, l, "glm-5.3-flash")
+	if from != PriceURL || pr.Input != 0.075543 || pr.Context != 1048576 || pr.Cached != 0.016788 {
+		t.Fatalf("glm: %+v %s", pr, from)
+	}
+	// the user's own exact entry wins over everything
+	pr, from, _ = ResolvePrice(pricing, l, "my-model")
+	if from != PriceManual || pr.Input != 0.5 {
+		t.Fatalf("manual: %+v %s", pr, from)
+	}
+	// a changed built-in entry counts as the user's
+	pricing["gpt-4o"] = store.Price{Input: 3, Output: 12, Context: 128000}
+	if pr, from, _ = ResolvePrice(pricing, l, "gpt-4o"); from != PriceManual || pr.Input != 3 {
+		t.Fatalf("edited default: %+v %s", pr, from)
+	}
+	// not in the list: pricing table prefix
+	if pr, from, _ = ResolvePrice(pricing, l, "claude-sonnet-4-5"); from != PriceTable || pr.Input != 3 {
+		t.Fatalf("table: %+v %s", pr, from)
+	}
+	// no list at all
+	if _, from, _ = ResolvePrice(pricing, nil, "glm-5.3-flash"); from != "" {
+		t.Fatalf("nil list: %s", from)
+	}
+	// cost uses the list price
+	if c := Cost(pr, llm.Usage{InputTokens: 1e6, OutputTokens: 1e6}); c != 18 {
+		t.Fatalf("cost %v", c)
 	}
 }

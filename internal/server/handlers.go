@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/sahand363/sark/internal/provprice"
 	"net/http"
 	"os"
 	"os/user"
@@ -135,6 +136,7 @@ func (s *Server) saveProvider(w http.ResponseWriter, r *http.Request) {
 		APIKey       string `json:"api_key"`
 		ClearKey     bool   `json:"clear_key"`
 		DefaultModel string `json:"default_model"`
+		PricingURL   string `json:"pricing_url"`
 	}
 	if !readJSON(w, r, &in) {
 		return
@@ -162,6 +164,11 @@ func (s *Server) saveProvider(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	p.Name, p.Kind, p.BaseURL, p.DefaultModel = trim(in.Name), in.Kind, trim(in.BaseURL), trim(in.DefaultModel)
+	p.PricingURL = trim(in.PricingURL)
+	if p.PricingURL != "" && !strings.HasPrefix(p.PricingURL, "http://") && !strings.HasPrefix(p.PricingURL, "https://") {
+		httpError(w, 400, "pricing URL must start with http:// or https://")
+		return
+	}
 	if in.ClearKey {
 		p.APIKeyEnc = ""
 	}
@@ -311,47 +318,89 @@ func (s *Server) providerModels(w http.ResponseWriter, r *http.Request) {
 // says about the model, and the price used (provider, pricing table, unknown).
 type modelRow struct {
 	store.ModelState
-	Name       string   `json:"name,omitempty"`
-	Input      *float64 `json:"input"`
-	Output     *float64 `json:"output"`
-	Cached     *float64 `json:"cached"`
-	Context    int      `json:"context,omitempty"`
-	PriceFrom  string   `json:"price_from"` // provider | manual (exact pricing entry) | table (prefix match) | unknown
-	Modalities []string `json:"modalities,omitempty"`
-	Tools      *bool    `json:"tools"`
-	Reasoning  *bool    `json:"reasoning"`
-	Tags       []string `json:"tags"`
+	Name         string   `json:"name,omitempty"`
+	Input        *float64 `json:"input"`
+	Output       *float64 `json:"output"`
+	Cached       *float64 `json:"cached"`
+	Context      int      `json:"context,omitempty"`
+	PriceFrom    string   `json:"price_from"`         // manual (user's exact entry) | url (provider's price list) | provider (/models) | table (prefix match) | unknown
+	TomanIn      *float64 `json:"toman_in,omitempty"` // the shop's own Toman prices (price list only)
+	TomanOut     *float64 `json:"toman_out,omitempty"`
+	PeakIn       *float64 `json:"peak_in,omitempty"` // busy-hour maximum, USD per 1M
+	PeakOut      *float64 `json:"peak_out,omitempty"`
+	PeakTomanIn  *float64 `json:"peak_toman_in,omitempty"`
+	PeakTomanOut *float64 `json:"peak_toman_out,omitempty"`
+	Rank         int      `json:"rank,omitempty"`
+	Pinned       bool     `json:"pinned,omitempty"`
+	Modalities   []string `json:"modalities,omitempty"`
+	Tools        *bool    `json:"tools"`
+	Reasoning    *bool    `json:"reasoning"`
+	Tags         []string `json:"tags"`
 }
 
-// buildModelRow merges the provider's metadata with the pricing table.
-func buildModelRow(kind string, st store.ModelState, info *llm.ModelInfo, pricing map[string]store.Price) modelRow {
+// buildModelRow merges the provider's metadata, its published price list and
+// the pricing table. Price priority: the user's exact entry (M) > the price
+// list (P) > prices in /models (P) > pricing-table prefix (T) > unknown.
+func buildModelRow(kind string, st store.ModelState, info *llm.ModelInfo, pl *provprice.List, pricing map[string]store.Price) modelRow {
 	row := modelRow{ModelState: st, PriceFrom: "unknown"}
 	if info != nil {
 		row.Name, row.Context, row.Modalities = info.Name, info.Context, info.Modalities
 		row.Tools, row.Reasoning = info.Tools, info.Reasoning
-		if info.Input != nil && info.Output != nil {
-			row.Input, row.Output, row.Cached, row.PriceFrom = info.Input, info.Output, info.Cached, "provider"
+	}
+	pm, inList := pl.Get(st.Model)
+	if inList {
+		if row.Name == "" {
+			row.Name = pm.Name
+		}
+		if pm.Context > 0 {
+			row.Context = pm.Context
+		}
+		if pm.Tools != nil {
+			row.Tools = pm.Tools
+		}
+		if pm.Reasoning != nil {
+			row.Reasoning = pm.Reasoning
+		}
+		if pm.Vision != nil {
+			row.Modalities = []string{"text"}
+			if *pm.Vision {
+				row.Modalities = append(row.Modalities, "image")
+			}
+		}
+		row.Rank, row.Pinned = pm.Rank, pm.Pinned
+	}
+	fp := func(v float64) *float64 { return &v }
+	tab, tabOK := agent.LookupPrice(pricing, st.Model)
+	switch {
+	case agent.IsManualPrice(pricing, st.Model):
+		row.Input, row.Output, row.PriceFrom = fp(tab.Input), fp(tab.Output), agent.PriceManual
+		if tab.Cached > 0 {
+			row.Cached = fp(tab.Cached)
+		}
+	case inList && pm.USD != nil:
+		row.Input, row.Output, row.PriceFrom = fp(pm.USD.Input), fp(pm.USD.Output), agent.PriceURL
+		if pm.USD.Cached > 0 {
+			row.Cached = fp(pm.USD.Cached)
+		}
+		if pm.Toman != nil {
+			row.TomanIn, row.TomanOut = fp(pm.Toman.Input), fp(pm.Toman.Output)
+		}
+		if pm.PeakUSD != nil {
+			row.PeakIn, row.PeakOut = fp(pm.PeakUSD.Input), fp(pm.PeakUSD.Output)
+		}
+		if pm.PeakToman != nil {
+			row.PeakTomanIn, row.PeakTomanOut = fp(pm.PeakToman.Input), fp(pm.PeakToman.Output)
+		}
+	case info != nil && info.Input != nil && info.Output != nil:
+		row.Input, row.Output, row.Cached, row.PriceFrom = info.Input, info.Output, info.Cached, agent.PriceProvider
+	case tabOK:
+		row.Input, row.Output, row.PriceFrom = fp(tab.Input), fp(tab.Output), agent.PriceTable
+		if tab.Cached > 0 {
+			row.Cached = fp(tab.Cached)
 		}
 	}
-	if row.PriceFrom != "provider" {
-		if pr, ok := agent.LookupPrice(pricing, st.Model); ok {
-			in, out := pr.Input, pr.Output
-			row.Input, row.Output, row.PriceFrom = &in, &out, "table"
-			if pr.Cached > 0 {
-				c := pr.Cached
-				row.Cached = &c
-			}
-			if _, exact := pricing[st.Model]; exact {
-				row.PriceFrom = "manual"
-			}
-			if row.Context == 0 {
-				row.Context = pr.Context
-			}
-		}
-	} else if row.Context == 0 {
-		if pr, ok := agent.LookupPrice(pricing, st.Model); ok {
-			row.Context = pr.Context
-		}
+	if row.Context == 0 && tabOK {
+		row.Context = tab.Context
 	}
 	guessCaps(kind, &row)
 	row.Tags = modelTags(row)
@@ -450,7 +499,9 @@ func (s *Server) modelCards(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	set, _ := s.st.GetSettings()
-	listed, lerr := s.listedModelInfos(r.Context(), id, r.URL.Query().Get("refresh") != "")
+	fresh := r.URL.Query().Get("refresh") != ""
+	listed, lerr := s.listedModelInfos(r.Context(), id, fresh)
+	pl, perr := s.ag.ProviderPrices(r.Context(), prov, fresh)
 	out := []modelRow{}
 	seen := map[string]bool{}
 	for i := range listed {
@@ -460,17 +511,26 @@ func (s *Server) modelCards(w http.ResponseWriter, r *http.Request) {
 		}
 		st := states[m]
 		st.Model, st.Listed = m, true
-		out = append(out, buildModelRow(prov.Kind, st, &listed[i], set.Pricing))
+		out = append(out, buildModelRow(prov.Kind, st, &listed[i], pl, set.Pricing))
 		seen[m] = true
 	}
 	for m, st := range states { // saved models the provider no longer lists
 		if !seen[m] && (st.Enabled || st.Status != "") {
-			out = append(out, buildModelRow(prov.Kind, st, nil, set.Pricing))
+			out = append(out, buildModelRow(prov.Kind, st, nil, pl, set.Pricing))
 		}
 	}
 	res := map[string]any{"models": out}
 	if lerr != nil {
 		res["error"] = lerr.Error()
+	}
+	if u, probe := agent.PricingURL(prov); u != "" && (!probe || pl != nil) {
+		res["pricing_url"] = u
+	}
+	if pl != nil {
+		res["pricing"] = map[string]any{"fx": pl.FX, "updated": pl.Updated, "fetched": pl.Fetched.Unix(), "provider": prov.Name}
+	}
+	if perr != nil {
+		res["pricing_error"] = perr.Error()
 	}
 	writeJSON(w, res)
 }
@@ -825,6 +885,13 @@ func (s *Server) getChat(w http.ResponseWriter, r *http.Request) {
 	run := s.ag.Get(c.ID)
 	set, _ := s.st.GetSettings()
 	_, priced := agent.LookupPrice(set.Pricing, c.Model)
+	pid := c.ProviderID
+	if pid == 0 {
+		pid = set.DefaultProviderID
+	}
+	if prov, err := s.st.GetProvider(pid); err == nil && c.Model != "" {
+		_, _, priced = s.ag.PriceFor(r.Context(), prov, set.Pricing, c.Model)
+	}
 	writeJSON(w, map[string]any{"chat": c, "messages": msgs, "running": run != nil && !run.Finished(), "priced": priced,
 		"plan": s.ag.Plan(c.ID), "undo_turns": s.ag.UndoTurns(c.ID)})
 }
