@@ -83,6 +83,7 @@ func Run(ctx context.Context) error {
 
 	s := &Server{cfg: cfg, st: st, box: box, ag: agent.New(st, box), lim: newLimiter()}
 	s.ag.RecoverInboxes()
+	s.fxFetcher().Current() // starts fetching the USD→Toman rate in the background
 	s.tg = tg.New(st, box, s.ag)
 	s.tg.Start()
 	s.pb = pbot.New(st, box)
@@ -232,6 +233,7 @@ func (s *Server) routes() http.Handler {
 	api.HandleFunc("GET /api/providers/{id}/models", s.providerModels)
 	api.HandleFunc("POST /api/providers/preview-models", s.previewModels)
 	api.HandleFunc("GET /api/providers/{id}/model-cards", s.modelCards)
+	api.HandleFunc("GET /api/fx/usd-toman", s.usdToman)
 	api.HandleFunc("POST /api/providers/{id}/model-test", s.testModel)
 	api.HandleFunc("PUT /api/providers/{id}/model-enabled", s.setModelEnabled)
 	api.HandleFunc("GET /api/servers", s.listServers)

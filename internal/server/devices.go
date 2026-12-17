@@ -145,6 +145,10 @@ func (s *Server) putBrowserPrefs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in.Deny = webtool.NormalizeDomains(in.Deny)
+	if m := in.ReleaseAfterMin; m != nil && (*m < 0 || *m > 1440) {
+		httpError(w, 400, "release after must be 0 (never) to 1440 minutes")
+		return
+	}
 	in.Set = true
 	set, err := s.st.GetSettings()
 	if err != nil {

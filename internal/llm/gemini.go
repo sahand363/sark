@@ -16,11 +16,11 @@ import (
 // (streaming + tool calls), and its native API for the model list, which
 // says which models can generate content.
 
-func listGeminiModels(ctx context.Context, p ProviderConfig) ([]string, error) {
+func listGeminiModels(ctx context.Context, p ProviderConfig) ([]ModelInfo, error) {
 	native := strings.TrimSuffix(p.base(), "/openai") // .../v1beta
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	var ids []string
+	var ids []ModelInfo
 	token := ""
 	for page := 0; page < 20; page++ {
 		u := native + "/models?pageSize=1000"
@@ -43,8 +43,11 @@ func listGeminiModels(ctx context.Context, p ProviderConfig) ([]string, error) {
 		}
 		var out struct {
 			Models []struct {
-				Name    string   `json:"name"`
-				Methods []string `json:"supportedGenerationMethods"`
+				Name        string   `json:"name"`
+				DisplayName string   `json:"displayName"`
+				InputLimit  int      `json:"inputTokenLimit"`
+				Thinking    *bool    `json:"thinking"`
+				Methods     []string `json:"supportedGenerationMethods"`
 			} `json:"models"`
 			Next string `json:"nextPageToken"`
 		}
@@ -59,14 +62,14 @@ func listGeminiModels(ctx context.Context, p ProviderConfig) ([]string, error) {
 			if skipModel(id, "embedding", "aqa", "imagen", "veo", "tts", "-image", "native-audio", "live", "robotics", "computer-use") {
 				continue
 			}
-			ids = append(ids, id)
+			ids = append(ids, ModelInfo{ID: id, Name: m.DisplayName, Context: m.InputLimit, Reasoning: m.Thinking})
 		}
 		if out.Next == "" {
 			break
 		}
 		token = out.Next
 	}
-	sort.Sort(sort.Reverse(sort.StringSlice(ids))) // newest families first
+	sort.SliceStable(ids, func(i, j int) bool { return ids[i].ID > ids[j].ID }) // newest families first
 	return ids, nil
 }
 

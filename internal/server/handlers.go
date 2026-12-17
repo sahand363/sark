@@ -101,6 +101,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if in.Pricing == nil {
 		in.Pricing = store.DefaultPricing()
 	}
+	if in.UsdTomanRate < 0 {
+		in.UsdTomanRate = 0
+	}
 	// the exit proxy has its own endpoint; never let a stale copy overwrite it
 	if cur, err := s.st.GetSettings(); err == nil {
 		in.ExitProxy = cur.ExitProxy
@@ -200,8 +203,8 @@ func (s *Server) providerConfig(id int64) (llm.ProviderConfig, error) {
 }
 
 type cachedModels struct {
-	at     time.Time
-	models []string
+	at    time.Time
+	infos []llm.ModelInfo
 }
 
 var modelCache sync.Map // provider id -> cachedModels
@@ -213,30 +216,36 @@ func (s *Server) testProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	start := time.Now()
-	models, err := llm.ListModels(r.Context(), pc)
+	infos, err := llm.ListModelsDetailed(r.Context(), pc)
 	if err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	modelCache.Store(pathID(r), cachedModels{time.Now(), models})
-	writeJSON(w, map[string]any{"ok": true, "models": models, "latency_ms": time.Since(start).Milliseconds()})
+	modelCache.Store(pathID(r), cachedModels{time.Now(), infos})
+	writeJSON(w, map[string]any{"ok": true, "models": llm.ModelIDs(infos), "latency_ms": time.Since(start).Milliseconds()})
 }
 
 // listedModels returns the provider's model list, cached for 10 minutes.
 func (s *Server) listedModels(ctx context.Context, id int64, fresh bool) ([]string, error) {
+	infos, err := s.listedModelInfos(ctx, id, fresh)
+	return llm.ModelIDs(infos), err
+}
+
+// listedModelInfos is listedModels with the metadata the provider gave.
+func (s *Server) listedModelInfos(ctx context.Context, id int64, fresh bool) ([]llm.ModelInfo, error) {
 	if v, ok := modelCache.Load(id); ok && !fresh && time.Since(v.(cachedModels).at) < 10*time.Minute {
-		return v.(cachedModels).models, nil
+		return v.(cachedModels).infos, nil
 	}
 	pc, err := s.providerConfig(id)
 	if err != nil {
 		return nil, err
 	}
-	models, err := llm.ListModels(ctx, pc)
+	infos, err := llm.ListModelsDetailed(ctx, pc)
 	if err != nil {
 		return nil, err
 	}
-	modelCache.Store(id, cachedModels{time.Now(), models})
-	return models, nil
+	modelCache.Store(id, cachedModels{time.Now(), infos})
+	return infos, nil
 }
 
 // providerModels feeds the model dropdowns: the active models when the user
@@ -298,10 +307,140 @@ func (s *Server) providerModels(w http.ResponseWriter, r *http.Request) {
 	reply(models)
 }
 
-// modelCards lists every model with its active flag and last test result.
+// modelRow is one line of the model table: saved state, what the provider
+// says about the model, and the price used (provider, pricing table, unknown).
+type modelRow struct {
+	store.ModelState
+	Name       string   `json:"name,omitempty"`
+	Input      *float64 `json:"input"`
+	Output     *float64 `json:"output"`
+	Cached     *float64 `json:"cached"`
+	Context    int      `json:"context,omitempty"`
+	PriceFrom  string   `json:"price_from"` // provider | manual (exact pricing entry) | table (prefix match) | unknown
+	Modalities []string `json:"modalities,omitempty"`
+	Tools      *bool    `json:"tools"`
+	Reasoning  *bool    `json:"reasoning"`
+	Tags       []string `json:"tags"`
+}
+
+// buildModelRow merges the provider's metadata with the pricing table.
+func buildModelRow(kind string, st store.ModelState, info *llm.ModelInfo, pricing map[string]store.Price) modelRow {
+	row := modelRow{ModelState: st, PriceFrom: "unknown"}
+	if info != nil {
+		row.Name, row.Context, row.Modalities = info.Name, info.Context, info.Modalities
+		row.Tools, row.Reasoning = info.Tools, info.Reasoning
+		if info.Input != nil && info.Output != nil {
+			row.Input, row.Output, row.Cached, row.PriceFrom = info.Input, info.Output, info.Cached, "provider"
+		}
+	}
+	if row.PriceFrom != "provider" {
+		if pr, ok := agent.LookupPrice(pricing, st.Model); ok {
+			in, out := pr.Input, pr.Output
+			row.Input, row.Output, row.PriceFrom = &in, &out, "table"
+			if pr.Cached > 0 {
+				c := pr.Cached
+				row.Cached = &c
+			}
+			if _, exact := pricing[st.Model]; exact {
+				row.PriceFrom = "manual"
+			}
+			if row.Context == 0 {
+				row.Context = pr.Context
+			}
+		}
+	} else if row.Context == 0 {
+		if pr, ok := agent.LookupPrice(pricing, st.Model); ok {
+			row.Context = pr.Context
+		}
+	}
+	guessCaps(kind, &row)
+	row.Tags = modelTags(row)
+	return row
+}
+
+// guessCaps fills tools/reasoning/vision for providers whose lists say
+// nothing, from the provider kind and well-known model families.
+func guessCaps(kind string, row *modelRow) {
+	id := strings.ToLower(row.Model)
+	if i := strings.LastIndex(id, "/"); i >= 0 && kind != llm.KindOpenAICompat {
+		id = id[i+1:]
+	}
+	yes, no := true, false
+	has := func(ws ...string) bool {
+		for _, w := range ws {
+			if strings.Contains(id, w) {
+				return true
+			}
+		}
+		return false
+	}
+	if row.Tools == nil {
+		switch {
+		case kind == llm.KindAnthropic || kind == llm.KindGemini:
+			row.Tools = &yes
+		case kind == llm.KindOpenAI && has("gpt-4", "gpt-5", "o3", "o4", "o1"):
+			row.Tools = &yes
+		}
+	}
+	if row.Reasoning == nil {
+		switch {
+		case has("thinking", "reason", "-r1", "/r1", "qwq", "deepseek-r"):
+			row.Reasoning = &yes
+		case kind == llm.KindOpenAI && (strings.HasPrefix(id, "o1") || strings.HasPrefix(id, "o3") || strings.HasPrefix(id, "o4") || strings.HasPrefix(id, "gpt-5")):
+			row.Reasoning = &yes
+		case kind == llm.KindAnthropic && has("opus-4", "sonnet-4", "haiku-4", "3-7-sonnet"):
+			row.Reasoning = &yes
+		case kind == llm.KindGemini && has("gemini-2.5", "gemini-3"):
+			row.Reasoning = &yes
+		case kind == llm.KindAnthropic || kind == llm.KindGemini:
+			row.Reasoning = &no
+		}
+	}
+	if len(row.Modalities) == 0 {
+		switch {
+		case kind == llm.KindAnthropic && has("claude-3", "claude-opus", "claude-sonnet", "claude-haiku"),
+			kind == llm.KindGemini && has("gemini"),
+			kind == llm.KindOpenAI && has("gpt-4o", "gpt-4.1", "gpt-5", "o3", "o4"),
+			has("vision", "-vl", "llava"):
+			row.Modalities = []string{"text", "image"}
+		}
+	}
+}
+
+// modelTags are the "Good for" labels.
+func modelTags(row modelRow) []string {
+	tags := []string{}
+	id := strings.ToLower(row.Model)
+	if row.Input != nil && row.Output != nil && *row.Input <= 0.5 && *row.Output <= 2 {
+		tags = append(tags, "cheap")
+	}
+	for _, w := range []string{"flash", "mini", "nano", "haiku", "lite", "small", "turbo", "instant", "fast", "8b", "7b", "3b"} {
+		if strings.Contains(id, w) {
+			tags = append(tags, "fast")
+			break
+		}
+	}
+	for _, m := range row.Modalities {
+		if m == "image" {
+			tags = append(tags, "image")
+			break
+		}
+	}
+	if row.Tools != nil && *row.Tools {
+		tags = append(tags, "tools")
+	}
+	if row.Reasoning != nil && *row.Reasoning {
+		tags = append(tags, "thinking")
+	}
+	return tags
+}
+
+// modelCards lists every model with its active flag, last test result,
+// metadata and price (the model table).
 func (s *Server) modelCards(w http.ResponseWriter, r *http.Request) {
 	id := pathID(r)
-	if _, err := s.st.GetProvider(id); err != nil {
+	prov, err := s.st.GetProvider(id)
+	if err != nil {
 		notFoundOr500(w, err)
 		return
 	}
@@ -310,18 +449,23 @@ func (s *Server) modelCards(w http.ResponseWriter, r *http.Request) {
 		httpError(w, 500, err.Error())
 		return
 	}
-	listed, lerr := s.listedModels(r.Context(), id, r.URL.Query().Get("refresh") != "")
-	out := []store.ModelState{}
+	set, _ := s.st.GetSettings()
+	listed, lerr := s.listedModelInfos(r.Context(), id, r.URL.Query().Get("refresh") != "")
+	out := []modelRow{}
 	seen := map[string]bool{}
-	for _, m := range listed {
+	for i := range listed {
+		m := listed[i].ID
+		if seen[m] {
+			continue
+		}
 		st := states[m]
 		st.Model, st.Listed = m, true
-		out = append(out, st)
+		out = append(out, buildModelRow(prov.Kind, st, &listed[i], set.Pricing))
 		seen[m] = true
 	}
 	for m, st := range states { // saved models the provider no longer lists
 		if !seen[m] && (st.Enabled || st.Status != "") {
-			out = append(out, st)
+			out = append(out, buildModelRow(prov.Kind, st, nil, set.Pricing))
 		}
 	}
 	res := map[string]any{"models": out}

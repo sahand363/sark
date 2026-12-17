@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sahand363/sark/internal/devices"
@@ -72,17 +73,30 @@ type Manager struct {
 	sess    map[int64]*Session
 	allowed map[[2]int64]bool // (device, chat) the user allowed on the PC
 	stop    chan struct{}
+
+	// Busy reports whether a chat has a task running (set by the agent).
+	// PC tabs are never released while a chat that used them is busy.
+	Busy func(chatID int64) bool
+	// release detaches sark from a PC's tabs (the extension's "release").
+	// Replaced in tests.
+	release func(ctx context.Context, dev int64) error
 }
 
 // NewManager starts the idle reaper.
 func NewManager(st *store.Store, hub *devices.Hub) *Manager {
 	m := &Manager{St: st, Hub: hub, sess: map[int64]*Session{}, allowed: map[[2]int64]bool{}, stop: make(chan struct{})}
+	m.release = func(ctx context.Context, dev int64) error {
+		if m.Hub == nil || !m.Hub.Online(dev) {
+			return errors.New("offline")
+		}
+		return m.Hub.Call(ctx, dev, "release", nil, nil)
+	}
 	go m.reaper()
 	return m
 }
 
 func (m *Manager) reaper() {
-	t := time.NewTicker(time.Minute)
+	t := time.NewTicker(releaseTick)
 	defer t.Stop()
 	for {
 		select {
@@ -90,6 +104,7 @@ func (m *Manager) reaper() {
 			return
 		case <-t.C:
 		}
+		m.releaseIdle(time.Now())
 		m.mu.Lock()
 		ss := make([]*Session, 0, len(m.sess))
 		for _, s := range m.sess {
@@ -271,6 +286,7 @@ type Session struct {
 	tab      string
 	prepared map[string]bool
 	lastUse  time.Time
+	pcDev    atomic.Int64 // PC device whose tabs this chat may hold attached (0 = none / released)
 
 	refMu   sync.Mutex
 	refs    map[string]refInfo
@@ -302,9 +318,13 @@ func (s *Session) do(ctx context.Context, env Env, fn func(d Driver) (string, er
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.lastUse = time.Now()
+	defer func() { s.lastUse = time.Now() }()
 	d, err := s.ensure(ctx, env)
 	if err != nil {
 		return "", err
+	}
+	if d.Remote() && s.target.Device > 0 {
+		s.pcDev.Store(s.target.Device) // attached on the PC: release it later
 	}
 	out, err := fn(d)
 	if err != nil && d.Remote() && devices.IsCode(err, devices.ErrCodeNotFound) && s.tab != "" {
@@ -1130,4 +1150,63 @@ func (s *Session) Label() string {
 		state = "online"
 	}
 	return fmt.Sprintf("your PC's Chrome %q (%s)", name, state)
+}
+
+// releaseTick is how often idle PC tabs are looked for.
+var releaseTick = 20 * time.Second
+
+// releaseIdle detaches sark from a PC's tabs (Chrome then hides its
+// "started debugging this browser" bar) once every chat that used that PC
+// has no task running and made no browser call for the Settings > Browser
+// "release after" time. The next browser call attaches again by itself.
+func (m *Manager) releaseIdle(now time.Time) {
+	set, err := m.St.GetSettings()
+	if err != nil {
+		return
+	}
+	after := set.Browser.ReleaseAfter()
+	if after <= 0 {
+		return
+	}
+	m.mu.Lock()
+	ss := make([]*Session, 0, len(m.sess))
+	for _, s := range m.sess {
+		ss = append(ss, s)
+	}
+	m.mu.Unlock()
+	held := map[int64][]*Session{} // device -> idle sessions, locked
+	blocked := map[int64]bool{}
+	for _, s := range ss {
+		dev := s.pcDev.Load()
+		if dev == 0 {
+			continue
+		}
+		if blocked[dev] || (m.Busy != nil && m.Busy(s.chat)) || !s.mu.TryLock() {
+			blocked[dev] = true
+			continue
+		}
+		if now.Sub(s.lastUse) < after || s.pcDev.Load() != dev {
+			s.mu.Unlock()
+			blocked[dev] = true
+			continue
+		}
+		held[dev] = append(held[dev], s) // stays locked: no browser call starts during the release
+	}
+	for dev, list := range held {
+		if !blocked[dev] {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			err := m.release(ctx, dev)
+			cancel()
+			if err == nil {
+				log.Printf("browser: released the tabs on device #%d (idle %s after the task)", dev, after)
+				for _, s := range list {
+					s.pcDev.Store(0)
+					s.prepared = map[string]bool{} // DevTools domains are enabled again after re-attaching
+				}
+			}
+		}
+		for _, s := range list {
+			s.mu.Unlock()
+		}
+	}
 }

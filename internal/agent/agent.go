@@ -51,6 +51,7 @@ func New(st *store.Store, box *secret.Box) *Agent {
 	a.Devices = devices.NewHub(st)
 	a.Browsers = browser.NewManager(st, a.Devices)
 	a.Devices.OnEvent = a.Browsers.OnDeviceEvent
+	a.Browsers.Busy = func(chatID int64) bool { r := a.Get(chatID); return r != nil && !r.Finished() }
 	a.Devices.Config = func(store.Device) any {
 		set, _ := st.GetSettings()
 		return map[string]any{"deny": set.Browser.Deny}

@@ -160,6 +160,7 @@ type Price struct {
 	Input   float64 `json:"input"`
 	Output  float64 `json:"output"`
 	Context int     `json:"context"`
+	Cached  float64 `json:"cached,omitempty"` // cached input, shown in the model table (0 = not set)
 }
 
 // ModelRef names one model of one provider.
@@ -191,6 +192,7 @@ type Settings struct {
 	ExitProxy          ExitProxy        `json:"exit_proxy"`         // browse through another server (password kept encrypted in kv)
 	Browser            BrowserPrefs     `json:"browser"`            // which browser the agent drives, PC Chrome rules
 	Pricing            map[string]Price `json:"pricing"`
+	UsdTomanRate       float64          `json:"usd_toman_rate"` // manual USD→Toman rate for the model table (0 = automatic)
 }
 
 // ExitProxy is the "browse through another server" setting. The password is
@@ -211,6 +213,26 @@ type BrowserPrefs struct {
 	Screenshots string   `json:"screenshots"`  // off | on (when the agent asks) | always (after every action)
 	AskPassword bool     `json:"ask_password"` // typing into a password field needs approval in chat
 	Set         bool     `json:"set"`          // saved at least once (so an emptied deny list stays empty)
+	// ReleaseAfterMin: minutes after a task that used the PC's Chrome ends
+	// (with no browser call since) before sark detaches from its tabs, which
+	// removes Chrome's "started debugging" bar. nil = default (2), 0 = never.
+	ReleaseAfterMin *int `json:"release_after_min,omitempty"`
+}
+
+// DefaultReleaseAfterMin is the default of BrowserPrefs.ReleaseAfterMin.
+const DefaultReleaseAfterMin = 2
+
+// ReleaseAfter is how long after the last browser call (with no task
+// running) PC tabs are released; 0 means never.
+func (b BrowserPrefs) ReleaseAfter() time.Duration {
+	m := DefaultReleaseAfterMin
+	if b.ReleaseAfterMin != nil {
+		m = *b.ReleaseAfterMin
+	}
+	if m <= 0 {
+		return 0
+	}
+	return time.Duration(m) * time.Minute
 }
 
 // DefaultBrowserDeny is the starting deny list: e-mail, account and payment
@@ -237,28 +259,28 @@ func DefaultExitProxy() ExitProxy {
 // DefaultPricing is a starting point; prices change, so it is editable.
 func DefaultPricing() map[string]Price {
 	return map[string]Price{
-		"claude-opus-4-5":       {5, 25, 200000},
-		"claude-opus-4":         {15, 75, 200000},
-		"claude-sonnet-4":       {3, 15, 200000},
-		"claude-haiku-4":        {1, 5, 200000},
-		"claude-3-5-haiku":      {0.8, 4, 200000},
-		"gpt-5":                 {1.25, 10, 400000},
-		"gpt-5-mini":            {0.25, 2, 400000},
-		"gpt-5-nano":            {0.05, 0.4, 400000},
-		"gpt-4.1":               {2, 8, 1000000},
-		"gpt-4.1-mini":          {0.4, 1.6, 1000000},
-		"gpt-4o":                {2.5, 10, 128000},
-		"gpt-4o-mini":           {0.15, 0.6, 128000},
-		"o3":                    {2, 8, 200000},
-		"o4-mini":               {1.1, 4.4, 200000},
-		"gemini-3-pro":          {2, 12, 1048576},
-		"gemini-3-flash":        {0.5, 3, 1048576},
-		"gemini-2.5-pro":        {1.25, 10, 1048576},
-		"gemini-2.5-flash":      {0.3, 2.5, 1048576},
-		"gemini-2.5-flash-lite": {0.1, 0.4, 1048576},
-		"gemini-2.0-flash":      {0.1, 0.4, 1048576},
-		"deepseek-chat":         {0.27, 1.1, 64000},
-		"deepseek-reasoner":     {0.55, 2.19, 64000},
+		"claude-opus-4-5":       {5, 25, 200000, 0},
+		"claude-opus-4":         {15, 75, 200000, 0},
+		"claude-sonnet-4":       {3, 15, 200000, 0},
+		"claude-haiku-4":        {1, 5, 200000, 0},
+		"claude-3-5-haiku":      {0.8, 4, 200000, 0},
+		"gpt-5":                 {1.25, 10, 400000, 0},
+		"gpt-5-mini":            {0.25, 2, 400000, 0},
+		"gpt-5-nano":            {0.05, 0.4, 400000, 0},
+		"gpt-4.1":               {2, 8, 1000000, 0},
+		"gpt-4.1-mini":          {0.4, 1.6, 1000000, 0},
+		"gpt-4o":                {2.5, 10, 128000, 0},
+		"gpt-4o-mini":           {0.15, 0.6, 128000, 0},
+		"o3":                    {2, 8, 200000, 0},
+		"o4-mini":               {1.1, 4.4, 200000, 0},
+		"gemini-3-pro":          {2, 12, 1048576, 0},
+		"gemini-3-flash":        {0.5, 3, 1048576, 0},
+		"gemini-2.5-pro":        {1.25, 10, 1048576, 0},
+		"gemini-2.5-flash":      {0.3, 2.5, 1048576, 0},
+		"gemini-2.5-flash-lite": {0.1, 0.4, 1048576, 0},
+		"gemini-2.0-flash":      {0.1, 0.4, 1048576, 0},
+		"deepseek-chat":         {0.27, 1.1, 64000, 0},
+		"deepseek-reasoner":     {0.55, 2.19, 64000, 0},
 	}
 }
 

@@ -13,7 +13,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"sort"
 	"strings"
 	"time"
 )
@@ -199,63 +198,11 @@ func stream(ctx context.Context, p ProviderConfig, req Request, onText func(stri
 
 // ListModels is used by "Test connection".
 func ListModels(ctx context.Context, p ProviderConfig) ([]string, error) {
-	if p.Kind == KindGemini {
-		return listGeminiModels(ctx, p)
-	}
-	var url string
-	hdr := http.Header{}
-	switch p.Kind {
-	case KindAnthropic:
-		url = p.base() + "/v1/models?limit=1000"
-		hdr.Set("x-api-key", p.APIKey)
-		hdr.Set("anthropic-version", "2023-06-01")
-	default:
-		url = p.base() + "/models"
-		if p.APIKey != "" {
-			hdr.Set("Authorization", "Bearer "+p.APIKey)
-		}
-	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	r, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	infos, err := ListModelsDetailed(ctx, p)
 	if err != nil {
 		return nil, err
 	}
-	r.Header = hdr
-	resp, err := httpClient.Do(r)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if resp.StatusCode/100 != 2 {
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncate(string(body), 500))
-	}
-	var out struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
-		Models []struct { // Ollama native shape, just in case
-			Name string `json:"name"`
-		} `json:"models"`
-	}
-	if err := json.Unmarshal(body, &out); err != nil {
-		return nil, fmt.Errorf("unexpected response: %s", truncate(string(body), 300))
-	}
-	var ids []string
-	for _, d := range out.Data {
-		ids = append(ids, d.ID)
-	}
-	for _, m := range out.Models {
-		ids = append(ids, m.Name)
-	}
-	if p.Kind == KindOpenAI {
-		ids = filterChatModels(ids)
-	}
-	if p.Kind != KindAnthropic { // Anthropic already returns newest first
-		sort.Strings(ids)
-	}
-	return ids, nil
+	return ModelIDs(infos), nil
 }
 
 func doStream(ctx context.Context, url string, hdr http.Header, body []byte) (*http.Response, error) {
