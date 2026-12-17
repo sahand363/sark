@@ -489,6 +489,10 @@
         </div>
         <p class="muted small warn-text" id="bpShotWarn">Screenshots and page text go to your model provider. With a contributor / training mode (for example muse-spark contributor) they may be used for training — on your PC that can include your own accounts. Prefer “Off” or “When the agent asks” there.</p>
         <label class="check"><input type="checkbox" name="ask_password"> Ask me in chat before the agent types into a password field</label>
+        <label>Release PC tabs after task ends (minutes; 0 = never)
+          <input type="number" name="release_after_min" min="0" max="1440" step="1" dir="ltr" style="max-width:8em">
+          <span class="muted small">When a task that used your PC's Chrome has ended and no browser call came for this long, sark detaches from its tabs, so Chrome's “sark started debugging this browser” bar goes away. The tabs stay in the sark group; the next browser call takes them back.</span>
+        </label>
         <label>Blocked sites on your PC (one per line; also blocks subdomains). The extension and the server both refuse them. chrome:// pages, other extensions and local files are always off limits.
           <textarea name="deny" rows="8" dir="ltr"></textarea>
         </label>
@@ -546,8 +550,15 @@
 
     <div class="tab hidden" id="tab-pricing">
       <p class="muted small">USD per 1M tokens. Models match by longest prefix (vendor prefixes like <code>anthropic/</code> are ignored). Context is used for auto-summarization. Prices change — check your provider.</p>
-      <table class="pricing"><thead><tr><th>Model prefix</th><th>Input $/M</th><th>Output $/M</th><th>Context</th><th></th></tr></thead><tbody id="pricingBody"></tbody></table>
+      <table class="pricing"><thead><tr><th>Model prefix</th><th>Input $/M</th><th>Output $/M</th><th>Cached $/M</th><th>Context</th><th></th></tr></thead><tbody id="pricingBody"></tbody></table>
       <div class="row"><button id="pricingAdd">+ Row</button><button class="primary" id="pricingSave">Save pricing</button><span class="muted small" id="pricingMsg"></span></div>
+      <h3>Toman prices</h3>
+      <div class="row">
+        <label class="inline">USD → Toman rate <input type="number" id="fxRate" min="0" step="100" placeholder="empty = automatic" dir="ltr" style="max-width:12em"></label>
+        <button type="button" id="fxSave">Save rate</button><button type="button" class="ghost" id="fxRefresh">Fetch now</button>
+      </div>
+      <p class="muted small" id="fxInfo"></p>
+      <p class="muted small">Used for the Toman columns of the model table (Providers &gt; Models). Automatic: the free-market dollar from tgju.org, or Tether's Toman price on Wallex if tgju fails, refreshed every 6 hours on the server.</p>
     </div>
   </div>
 </div>

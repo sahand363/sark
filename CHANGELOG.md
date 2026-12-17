@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.3.5 — 2026-12-17
+
+### Added
+- **Model table** (Settings > Providers > Models) replaces the model cards: Active, Default (sets the default model for new chats), model id + display name, "Good for" tags (cheap, fast, image, tools, thinking), input / output / cached USD per 1M, input / output Toman per 1M, context, tool support and test status with a Test button. Click any header to sort (numeric for prices and context, unknowns last; remembered in the browser). Toolbar: search, use filter, currency ($ / Toman / both), only active / only working, Test visible, Activate working, Refresh, count. Scrolls sideways on narrow screens.
+- Model metadata from the provider's `/models` when it has it (OpenRouter-style `pricing.prompt/completion/input_cache_read` per token, `context_length`, `architecture.input_modalities`, `supported_parameters` incl. tools/reasoning, `name`; Anthropic `display_name`; Gemini `displayName`, `inputTokenLimit`, `thinking`). Otherwise prices and context come from the Settings > Pricing table (prefix match). Each price shows where it came from: provider, yours (exact entry), pricing table, unknown. Prices that the provider does not give can be edited in the table (✎); they are saved as an exact-model entry in Settings > Pricing, so cost accounting uses them too. Pricing entries have an optional Cached column.
+- **USD → Toman rate**: fetched on the server and cached 6 h from tgju.org (free-market dollar, `price_dollar_rl`, Rial ÷ 10) with Wallex (`USDTTMN` last price, Toman) as fallback; values outside 20 000–5 000 000 Toman are refused, the last good value stays when all sources fail. Fetches follow the exit-proxy rules like web_fetch. Manual override in Settings > Pricing ("USD → Toman rate", empty = automatic), which also shows the automatic value, its source and time. `GET /api/fx/usd-toman`.
+- **PC Chrome: the "sark started debugging this browser" bar goes away after a task.** When no chat that used the PC's Chrome has a task running and none made a browser call for N minutes (Settings > Browser, "Release PC tabs after task ends", default 2, 0 = never), the server sends the extension's existing `release` method. Tabs stay in the sark group; the next browser call attaches again (DevTools domains are enabled again). Never released mid-run or during a browser call. Works with extension 0.3.4 (the extension is unchanged in this release).
+
 ## v0.3.4 — 2026-12-17
 
 ### Fixed

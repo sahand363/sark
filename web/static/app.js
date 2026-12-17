@@ -859,100 +859,199 @@ function renderProviders() {
       res, panel));
   }
 }
-// ---- model cards: every model as a card; test it (green/red) and activate it.
-// Active models are the ones offered in the chat's model dropdown.
+// ---- model table: every model of a provider with price, context, what it
+// is good for and its test result; tick Active to offer it in the chat's
+// model dropdown, pick Default for new chats, click a header to sort.
+const MT_COLS = [
+  { k: "active", t: "Active" }, { k: "default", t: "Default" }, { k: "model", t: "Model" }, { k: "tags", t: "Good for" },
+  { k: "input", t: "Input $/1M", c: "usd num" }, { k: "output", t: "Output $/1M", c: "usd num" }, { k: "cached", t: "Cached $/1M", c: "usd num" },
+  { k: "tin", t: "Input Toman/1M", c: "tm num" }, { k: "tout", t: "Output Toman/1M", c: "tm num" },
+  { k: "context", t: "Context", c: "num" }, { k: "tools", t: "Tools" }, { k: "status", t: "Status" }];
+const MT_SRC = { provider: ["P", "Price from the provider's model list"], manual: ["M", "Your price (exact entry in Settings > Pricing)"], table: ["T", "Price from the Settings > Pricing table (prefix match)"], unknown: ["?", "Price unknown — click ✎ to enter it"] };
+let fxCache = null;
+async function usdToman(refresh) {
+  if (!refresh && fxCache && Date.now() - fxCache.got < 5 * 60e3) return fxCache;
+  try { fxCache = await api("GET", "/api/fx/usd-toman" + (refresh ? "?refresh=1" : "")); fxCache.got = Date.now(); } catch (e) { fxCache = fxCache || { rate: 0 }; }
+  return fxCache;
+}
+const fmtUsd = v => v == null ? "—" : v === 0 ? "0" : v < 0.01 ? v.toPrecision(2) : v < 10 ? v.toFixed(3).replace(/0$/, "") : v.toFixed(2);
+const fmtCtx = n => !n ? "—" : n >= 1e6 ? (n / 1e6).toFixed(n % 1e6 ? 1 : 0) + "M" : Math.round(n / 1000) + "K";
 async function toggleModelCards(p, panel, refresh) {
   if (!refresh && !panel.classList.contains("hidden")) { show(panel, false); return; }
   show(panel, true);
   panel.replaceChildren(h("div", { class: "muted small", text: "Loading models…" }));
   let data;
+  const fxP = usdToman();
   try { data = await api("GET", `/api/providers/${p.id}/model-cards${refresh ? "?refresh=1" : ""}`); }
   catch (err) { panel.replaceChildren(h("div", { class: "err-text small", text: "✗ " + err.message })); return; }
+  let fx = await fxP;
+  const o = { rate: fx.rate || 0 };
   const models = data.models || [];
-  const grid = h("div", { class: "model-grid" });
-  const filter = h("input", { type: "search", placeholder: "Filter models…", dir: "ltr" });
-  const onlyActive = h("input", { type: "checkbox" });
+  const isDefault = m => S.settings.default_model === m.model && (+S.settings.default_provider_id || (S.providers[0] && S.providers[0].id)) === p.id;
+  const val = (m, k) => {
+    switch (k) {
+      case "active": return m.enabled ? 0 : 1;
+      case "default": return isDefault(m) ? 0 : 1;
+      case "model": return m.model.toLowerCase();
+      case "tags": return (m.tags || []).length ? -(m.tags || []).length : null;
+      case "tin": return m.input == null || !o.rate ? null : m.input * o.rate;
+      case "tout": return m.output == null || !o.rate ? null : m.output * o.rate;
+      case "context": return m.context || null;
+      case "tools": return m.tools == null ? null : m.tools ? 0 : 1;
+      case "status": return m.status === "ok" ? m.latency_ms : m.status === "fail" ? 1e12 : null;
+      default: return m[k] == null ? null : m[k];
+    }
+  };
+  let sort = { k: "status", dir: 1 };
+  try { sort = Object.assign(sort, JSON.parse(localStorage.getItem("sark.modelTableSort") || "{}")); } catch (e) { /* default */ }
+  const filter = h("input", { type: "search", placeholder: "Search name or id…", dir: "ltr" });
+  const useSel = h("select", { title: "Good for" }, ...["all", "cheap", "fast", "image", "tools", "thinking"].map(v => h("option", { value: v, text: v === "all" ? "All uses" : v })));
+  const curSel = h("select", { title: "Currency" }, h("option", { value: "usd", text: "$" }), h("option", { value: "toman", text: "Toman" }), h("option", { value: "both", text: "$ + Toman" }));
+  curSel.value = localStorage.getItem("sark.modelCurrency") || "both";
+  const onlyActive = h("input", { type: "checkbox" }), onlyWorking = h("input", { type: "checkbox" });
   const count = h("span", { class: "muted small" });
-  const onlyWorking = h("input", { type: "checkbox" });
-  const sortSel = h("select", { class: "mc-sort", title: "Order of the cards" },
-    h("option", { value: "working", text: "Working first" }), h("option", { value: "name", text: "By name" }));
-  sortSel.value = localStorage.getItem("sark.modelSort") || "working";
-  // a single tick or test keeps the card where it is (re-sorting moved it to the top and lost your place)
-  const cards = models.map(m => modelCard(p, m, () => updateCount()));
-  let bulk = false;
-  const rank = m => m.status === "ok" ? (m.enabled ? 0 : 1) : m.status === "fail" ? 3 : 2;
-  function sortCards() {
-    const idx = models.map((_, i) => i);
-    if (sortSel.value === "working") idx.sort((a, b) => rank(models[a]) - rank(models[b]) || models[a].model.localeCompare(models[b].model));
-    else idx.sort((a, b) => models[a].model.localeCompare(models[b].model));
-    grid.append(...idx.map(i => cards[i]));
-  }
-  sortSel.addEventListener("change", () => { localStorage.setItem("sark.modelSort", sortSel.value); sortCards(); });
-  const activateWorking = h("button", { title: "Tick Active on every model that passed its test", onclick: async () => {
-    const todo = cards.filter((c, i) => models[i].status === "ok" && !models[i].enabled);
-    if (!todo.length) { alert("No working model left to activate. Test some first."); return; }
-    bulk = true; for (const c of todo) await c.setActive(true); bulk = false; sortCards();
-  } }, "Activate working");
+  const tbody = h("tbody");
+  const ths = MT_COLS.map(c => h("th", { class: (c.c || "") + " sortable", "data-k": c.k, title: "Sort by " + c.t, onclick: () => {
+    sort = sort.k === c.k ? { k: c.k, dir: -sort.dir } : { k: c.k, dir: 1 };
+    localStorage.setItem("sark.modelTableSort", JSON.stringify(sort)); apply();
+  } }, c.t, h("span", { class: "sort-ind" })));
+  const table = h("table", { class: "model-table cur-" + curSel.value, dir: "ltr" }, h("thead", {}, h("tr", {}, ...ths)), tbody);
+  Object.assign(o, { isDefault, onChange: () => updateCount(), onDefault: () => rows.forEach(r => r.paint()) });
+  const rows = models.map(m => modelRow(p, m, o));
   function updateCount() {
+    const vis = rows.filter(r => !r.classList.contains("hidden")).length;
     const a = models.filter(m => m.enabled).length, ok = models.filter(m => m.status === "ok").length;
-    count.textContent = `${models.length} models · ${ok} working · ${a} active` + (a ? "" : " (none active: the chat shows all)");
+    count.textContent = `${vis === models.length ? models.length : vis + " of " + models.length} models · ${ok} working · ${a} active` + (a ? "" : " (none active: the chat shows all)");
   }
-  function applyFilter() {
-    const q = filter.value.trim().toLowerCase();
-    cards.forEach((c, i) => show(c, (!q || models[i].model.toLowerCase().includes(q)) && (!onlyActive.checked || models[i].enabled) && (!onlyWorking.checked || models[i].status === "ok")));
+  function apply() {
+    const q = filter.value.trim().toLowerCase(), use = useSel.value;
+    const idx = models.map((_, i) => i);
+    idx.sort((a, b) => {
+      const x = val(models[a], sort.k), y = val(models[b], sort.k);
+      if (x == null && y == null) return models[a].model.localeCompare(models[b].model);
+      if (x == null) return 1; // unknowns last either way
+      if (y == null) return -1;
+      const c = typeof x === "string" ? x.localeCompare(y) : x - y;
+      return c * sort.dir || models[a].model.localeCompare(models[b].model);
+    });
+    tbody.append(...idx.map(i => rows[i]));
+    rows.forEach((r, i) => { const m = models[i];
+      show(r, (!q || m.model.toLowerCase().includes(q) || (m.name || "").toLowerCase().includes(q)) && (use === "all" || (m.tags || []).includes(use))
+        && (!onlyActive.checked || m.enabled) && (!onlyWorking.checked || m.status === "ok")); });
+    ths.forEach(th => { const on = th.dataset.k === sort.k; th.classList.toggle("sorted", on); th.lastChild.textContent = on ? (sort.dir > 0 ? " ▲" : " ▼") : ""; });
+    updateCount();
   }
-  filter.addEventListener("input", applyFilter);
-  onlyActive.addEventListener("change", applyFilter);
-  onlyWorking.addEventListener("change", applyFilter);
+  filter.addEventListener("input", apply);
+  for (const el of [useSel, onlyActive, onlyWorking]) el.addEventListener("change", apply);
+  curSel.addEventListener("change", () => { localStorage.setItem("sark.modelCurrency", curSel.value); table.className = "model-table cur-" + curSel.value; });
   const testVisible = h("button", { onclick: async () => {
-    const vis = cards.filter(c => !c.classList.contains("hidden"));
+    const vis = rows.filter(r => !r.classList.contains("hidden"));
     if (vis.length > 30 && !confirm(`Test ${vis.length} models? Each test is a tiny paid request.`)) return;
-    bulk = true; for (const c of vis) await c.runTest(); bulk = false; sortCards();
+    for (const r of vis) await r.runTest();
+    apply();
   } }, "Test visible");
-  grid.append(...cards);
+  const activateWorking = h("button", { title: "Tick Active on every model that passed its test", onclick: async () => {
+    const todo = rows.filter((r, i) => models[i].status === "ok" && !models[i].enabled);
+    if (!todo.length) { alert("No working model left to activate. Test some first."); return; }
+    for (const r of todo) await r.setActive(true);
+    apply();
+  } }, "Activate working");
+  const fxNote = h("span", { class: "muted small" });
+  const paintFx = () => {
+    fxNote.title = fx.from === "manual" ? "Manual rate (Settings > Pricing)" : fx.auto && fx.auto.source ? `${fx.auto.source}, ${new Date(fx.auto.at * 1000).toLocaleString()}` : "";
+    fxNote.textContent = o.rate ? `1 $ = ${fmtN(Math.round(o.rate))} Toman${fx.from === "manual" ? " (manual)" : ""}` : "Toman rate: fetching…";
+  };
+  paintFx();
+  if (!o.rate) setTimeout(async () => { // the server fetches it in the background on first use
+    fxCache = null; fx = await usdToman();
+    o.rate = fx.rate || 0; paintFx();
+    if (!o.rate) fxNote.textContent = "Toman rate not available (set one in Settings > Pricing)";
+    else rows.forEach(r => r.paint());
+  }, 4000);
   panel.replaceChildren(
-    h("div", { class: "row model-tools" }, filter, sortSel, h("label", { class: "inline small" }, onlyWorking, " Working only"),
-      h("label", { class: "inline small" }, onlyActive, " Active only"), testVisible, activateWorking,
-      h("button", { onclick: () => toggleModelCards(p, panel, true) }, "Refresh list"), count),
+    h("div", { class: "row model-tools" }, filter, useSel, curSel,
+      h("label", { class: "inline small" }, onlyActive, " Only active"), h("label", { class: "inline small" }, onlyWorking, " Only working"),
+      testVisible, activateWorking, h("button", { onclick: () => toggleModelCards(p, panel, true) }, "Refresh"), count),
+    h("div", { class: "row small mt-legend" }, fxNote, h("span", { class: "muted" }, "Price: ", h("b", { class: "src src-provider" }, "P"), " provider · ", h("b", { class: "src src-manual" }, "M"), " yours · ", h("b", { class: "src src-table" }, "T"), " pricing table · ", h("b", { class: "src src-unknown" }, "?"), " unknown (✎ to set)")),
     data.error ? h("div", { class: "err-text small", text: "Couldn't load the model list: " + data.error }) : "",
-    models.length ? grid : h("div", { class: "muted small", text: "No models. Check the API key, then Refresh list." }));
-  updateCount(); sortCards();
+    models.length ? h("div", { class: "model-table-wrap" }, table) : h("div", { class: "muted small", text: "No models. Check the API key, then Refresh." }));
+  apply();
 }
-function modelCard(p, m, onChange) {
-  const status = h("div", { class: "mc-status small" });
-  const testBtn = h("button", {}, "Test");
-  const act = h("input", { type: "checkbox" });
-  const card = h("div", { class: "model-card" },
-    h("div", { class: "mc-name", dir: "ltr", title: m.model, text: m.model }),
-    status,
-    h("div", { class: "row" }, testBtn, h("label", { class: "inline small" }, act, " Active")));
-  function paint() {
-    card.classList.toggle("ok", m.status === "ok");
-    card.classList.toggle("fail", m.status === "fail");
-    card.classList.toggle("active", !!m.enabled);
-    act.checked = !!m.enabled;
-    status.className = "mc-status small " + (m.status === "ok" ? "ok-text" : m.status === "fail" ? "err-text" : "muted");
-    status.textContent = m.status === "ok" ? `✓ Works · ${(m.latency_ms / 1000).toFixed(1)} s`
-      : m.status === "fail" ? "✗ " + (m.error || "failed") : (m.listed === false ? "No longer listed" : "Not tested");
+function modelRow(p, m, o) {
+  const act = h("input", { type: "checkbox", title: "Offer this model in the chat's model dropdown" });
+  const def = h("input", { type: "radio", name: "mt-default", title: "Default model for new chats" });
+  const status = h("span", { class: "small" });
+  const testBtn = h("button", { class: "mini" }, "Test");
+  const cell = (k, cls) => h("td", { class: cls || "", "data-k": k });
+  const c = Object.fromEntries(MT_COLS.map(col => [col.k, cell(col.k, col.c)]));
+  const tr = h("tr", {}, ...MT_COLS.map(col => c[col.k]));
+  c.active.append(act); c.default.append(def);
+  c.status.append(h("div", { class: "mt-status" }, status, testBtn));
+  const editable = () => m.price_from !== "provider";
+  tr.paint = () => {
+    tr.classList.toggle("ok", m.status === "ok"); tr.classList.toggle("fail", m.status === "fail"); tr.classList.toggle("active", !!m.enabled);
+    act.checked = !!m.enabled; def.checked = o.isDefault(m);
+    c.model.replaceChildren(h("div", { class: "mt-id", title: m.model, text: m.model }), m.name ? h("div", { class: "muted small mt-name", text: m.name }) : "");
+    c.tags.replaceChildren(...(m.tags || []).map(t => h("span", { class: "tag tag-" + t, text: t })));
+    const [sl, st] = MT_SRC[m.price_from] || MT_SRC.unknown;
+    c.input.replaceChildren(fmtUsd(m.input), " ", h("b", { class: "src src-" + (m.price_from || "unknown"), title: st, text: sl }),
+      editable() ? h("button", { class: "icon mini-edit", title: "Set this model's price", onclick: editPrice }, "✎") : "");
+    c.output.textContent = fmtUsd(m.output); c.cached.textContent = fmtUsd(m.cached);
+    c.tin.textContent = m.input == null || !o.rate ? "—" : fmtN(Math.round(m.input * o.rate));
+    c.tout.textContent = m.output == null || !o.rate ? "—" : fmtN(Math.round(m.output * o.rate));
+    c.context.textContent = fmtCtx(m.context);
+    c.tools.textContent = m.tools == null ? "?" : m.tools ? "yes" : "no";
+    c.tools.className = m.tools == null ? "muted" : m.tools ? "ok-text" : "";
+    status.className = "small " + (m.status === "ok" ? "ok-text" : m.status === "fail" ? "err-text" : "muted");
+    status.textContent = m.status === "ok" ? `✓ ${(m.latency_ms / 1000).toFixed(1)} s` : m.status === "fail" ? "✗ failed" : (m.listed === false ? "not listed" : "not tested");
     status.title = m.error || "";
+  };
+  function editPrice() {
+    if (tr.nextSibling && tr.nextSibling.classList && tr.nextSibling.classList.contains("mt-edit")) { tr.nextSibling.remove(); return; }
+    const inp = (v, step) => h("input", { type: "number", min: "0", step, value: v == null ? "" : v, dir: "ltr" });
+    const fi = inp(m.input, "0.01"), fo = inp(m.output, "0.01"), fc = inp(m.cached, "0.01"), fx = inp(m.context || "", "1000");
+    const msg = h("span", { class: "small muted" });
+    const er = h("tr", { class: "mt-edit" }, h("td", { colspan: MT_COLS.length },
+      h("div", { class: "row small" }, h("b", { text: m.model }), " — USD per 1M tokens:",
+        h("label", { class: "inline" }, "Input ", fi), h("label", { class: "inline" }, "Output ", fo), h("label", { class: "inline" }, "Cached ", fc), h("label", { class: "inline" }, "Context ", fx),
+        h("button", { class: "primary mini", onclick: async () => {
+          if (fi.value === "" || fo.value === "") { msg.textContent = "Input and output are needed."; return; }
+          const pr = { input: +fi.value, output: +fo.value, context: +fx.value || 0 };
+          if (fc.value !== "") pr.cached = +fc.value;
+          try {
+            S.settings = await api("PUT", "/api/settings", { ...S.settings, pricing: { ...(S.settings.pricing || {}), [m.model]: pr } });
+            Object.assign(m, { input: pr.input, output: pr.output, cached: fc.value === "" ? null : pr.cached, context: pr.context || m.context, price_from: "manual" });
+            er.remove(); tr.paint(); renderPricing();
+          } catch (err) { msg.textContent = "✗ " + err.message; }
+        } }, "Save"),
+        h("button", { class: "mini", onclick: () => er.remove() }, "Cancel"), msg,
+        h("span", { class: "muted" }, "Saved as an exact entry in Settings > Pricing, so cost accounting uses it too."))));
+    tr.after(er);
   }
-  card.runTest = async () => {
-    testBtn.disabled = true; card.classList.add("testing");
-    status.className = "mc-status small muted"; status.textContent = "Testing…";
+  tr.runTest = async () => {
+    testBtn.disabled = true; tr.classList.add("testing");
+    status.className = "small muted"; status.textContent = "Testing…";
     try { const r = await api("POST", `/api/providers/${p.id}/model-test`, { model: m.model }); const { listed, ...rest } = r.model; Object.assign(m, rest); }
     catch (err) { m.status = "fail"; m.error = err.message; }
     if (m.status === "ok") S.okModels.add(m.model); else S.okModels.delete(m.model);
-    testBtn.disabled = false; card.classList.remove("testing"); paint(); onChange();
+    testBtn.disabled = false; tr.classList.remove("testing"); tr.paint(); o.onChange();
   };
-  testBtn.addEventListener("click", card.runTest);
-  card.setActive = async (on) => {
+  testBtn.addEventListener("click", tr.runTest);
+  tr.setActive = async (on) => {
     try { await api("PUT", `/api/providers/${p.id}/model-enabled`, { model: m.model, enabled: on }); m.enabled = on; }
     catch (err) { alert(err.message); }
-    paint(); onChange();
+    tr.paint(); o.onChange();
   };
-  act.addEventListener("change", () => card.setActive(act.checked));
-  paint();
-  return card;
+  act.addEventListener("change", () => tr.setActive(act.checked));
+  def.addEventListener("change", async () => {
+    try {
+      S.settings = await api("PUT", "/api/settings", { ...S.settings, default_provider_id: p.id, default_model: m.model });
+      const f = $("#generalForm"); f.default_provider_id.value = String(p.id); loadDefaultModels(m.model);
+    } catch (err) { alert(err.message); }
+    o.onDefault();
+  });
+  tr.paint();
+  return tr;
 }
 function editProvider(p) {
   const f = $("#providerForm");
@@ -1054,6 +1153,7 @@ function pricingRow(k = "", v = { input: 0, output: 0, context: 128000 }) {
     h("td", {}, h("input", { value: k, dir: "ltr", "data-f": "k" })),
     h("td", {}, h("input", { type: "number", step: "0.01", value: v.input, "data-f": "input" })),
     h("td", {}, h("input", { type: "number", step: "0.01", value: v.output, "data-f": "output" })),
+    h("td", {}, h("input", { type: "number", step: "0.01", value: v.cached || "", placeholder: "—", "data-f": "cached" })),
     h("td", {}, h("input", { type: "number", step: "1000", value: v.context, "data-f": "context" })),
     h("td", {}, h("button", { class: "icon", onclick: () => tr.remove() }, "✕")));
   return tr;
@@ -1061,13 +1161,29 @@ function pricingRow(k = "", v = { input: 0, output: 0, context: 128000 }) {
 function renderPricing() {
   const body = $("#pricingBody");
   body.replaceChildren(...Object.keys(S.settings.pricing || {}).sort().map(k => pricingRow(k, S.settings.pricing[k])));
+  $("#fxRate").value = S.settings.usd_toman_rate || "";
+  renderFxInfo(false);
 }
+async function renderFxInfo(refresh) {
+  const el = $("#fxInfo");
+  el.textContent = refresh ? "Fetching…" : "";
+  const r = await usdToman(refresh);
+  const a = r.auto || {};
+  el.textContent = (a.toman ? `Automatic: 1 $ = ${fmtN(Math.round(a.toman))} Toman (${a.source}, ${new Date(a.at * 1000).toLocaleString()})` : "Automatic rate not fetched yet")
+    + (a.error ? ` · last try failed: ${a.error}` : "") + (r.from === "manual" ? " · the manual rate is in use" : "");
+}
+$("#fxRefresh").addEventListener("click", () => renderFxInfo(true));
+$("#fxSave").addEventListener("click", async () => {
+  const v = $("#fxRate").value.trim();
+  try { S.settings = await api("PUT", "/api/settings", { ...S.settings, usd_toman_rate: v === "" ? 0 : Math.max(0, +v) }); fxCache = null; $("#pricingMsg").textContent = "Saved."; renderFxInfo(false); }
+  catch (err) { $("#pricingMsg").textContent = err.message; }
+});
 $("#pricingAdd").addEventListener("click", () => $("#pricingBody").append(pricingRow()));
 $("#pricingSave").addEventListener("click", async () => {
   const pricing = {};
   for (const tr of $$("#pricingBody tr")) {
     const g = f => $(`[data-f=${f}]`, tr).value;
-    if (g("k").trim()) pricing[g("k").trim()] = { input: +g("input"), output: +g("output"), context: +g("context") };
+    if (g("k").trim()) pricing[g("k").trim()] = { input: +g("input"), output: +g("output"), context: +g("context"), ...(g("cached") !== "" ? { cached: +g("cached") } : {}) };
   }
   try { S.settings = await api("PUT", "/api/settings", { ...S.settings, pricing }); $("#pricingMsg").textContent = "Saved."; }
   catch (err) { $("#pricingMsg").textContent = err.message; }
@@ -1717,6 +1833,7 @@ async function renderBrowserPrefs() {
   f.default.value = p.default;
   f.screenshots.value = p.screenshots;
   f.ask_password.checked = !!p.ask_password;
+  f.release_after_min.value = p.release_after_min == null ? 2 : p.release_after_min;
   f.deny.value = (p.deny || []).join("\n");
 }
 async function renderBrowserTab() {
@@ -1735,6 +1852,7 @@ $("#bpForm").addEventListener("submit", async e => {
   msg.textContent = "Saving…";
   try {
     await api("PUT", "/api/browser/prefs", { default: f.default.value, screenshots: f.screenshots.value, ask_password: f.ask_password.checked,
+      release_after_min: f.release_after_min.value === "" ? 2 : Math.max(0, Math.round(+f.release_after_min.value || 0)),
       deny: f.deny.value.split(/[\s,]+/).map(x => x.trim()).filter(Boolean) });
     msg.textContent = "Saved."; renderBrowserPrefs();
   } catch (err) { msg.textContent = "✗ " + err.message; }
