@@ -858,16 +858,17 @@ function renderProviders() {
       h("button", { class: "danger", onclick: async () => { if (confirm("Delete provider " + p.name + "?")) { await api("DELETE", "/api/providers/" + p.id); await loadAll(); renderProviders(); } } }, "Delete"),
       res, panel));
   }
+  modelSheetWidth();
 }
 // ---- model table: every model of a provider with price, context, what it
 // is good for and its test result; tick Active to offer it in the chat's
 // model dropdown, pick Default for new chats, click a header to sort.
 const MT_COLS = [
-  { k: "active", t: "Active" }, { k: "default", t: "Default" }, { k: "model", t: "Model" }, { k: "tags", t: "Good for" },
-  { k: "input", t: "Input $/1M", c: "usd num" }, { k: "output", t: "Output $/1M", c: "usd num" }, { k: "cached", t: "Cached $/1M", c: "usd num" },
-  { k: "tin", t: "Input Toman/1M", c: "tm num" }, { k: "tout", t: "Output Toman/1M", c: "tm num" },
-  { k: "context", t: "Context", c: "num" }, { k: "tools", t: "Tools" }, { k: "status", t: "Status" }];
-const MT_SRC = { provider: ["P", "Price from the provider's model list"], manual: ["M", "Your price (exact entry in Settings > Pricing)"], table: ["T", "Price from the Settings > Pricing table (prefix match)"], unknown: ["?", "Price unknown — click ✎ to enter it"] };
+  { k: "active", t: "Active", c: "stick s1" }, { k: "default", t: "Def.", c: "stick s2" }, { k: "model", t: "Model · test", c: "stick s3" }, { k: "tags", t: "Good for" },
+  { k: "input", t: "Input /1M", c: "num" }, { k: "output", t: "Output /1M", c: "num" }, { k: "cached", t: "Cached /1M", c: "num" },
+  { k: "peak", t: "Peak in / out /1M", c: "num" }, { k: "context", t: "Context", c: "num" }, { k: "tools", t: "Tools" }];
+const MT_SORTS = [["status", "Working first"], ["rank", "Popular (provider rank)"], ["model", "Name"], ["input", "Input price"], ["output", "Output price"], ["context", "Context"]];
+const MT_SRC = { url: ["P", "Price from the provider's own price list (Pricing URL)"], provider: ["P", "Price from the provider's model list"], manual: ["M", "Your price (exact entry in Settings > Pricing) — wins over everything"], table: ["T", "Price from the Settings > Pricing table (prefix match)"], unknown: ["?", "Price unknown — click ✎ to enter it"] };
 let fxCache = null;
 async function usdToman(refresh) {
   if (!refresh && fxCache && Date.now() - fxCache.got < 5 * 60e3) return fxCache;
@@ -875,10 +876,15 @@ async function usdToman(refresh) {
   return fxCache;
 }
 const fmtUsd = v => v == null ? "—" : v === 0 ? "0" : v < 0.01 ? v.toPrecision(2) : v < 10 ? v.toFixed(3).replace(/0$/, "") : v.toFixed(2);
-const fmtCtx = n => !n ? "—" : n >= 1e6 ? (n / 1e6).toFixed(n % 1e6 ? 1 : 0) + "M" : Math.round(n / 1000) + "K";
+const fmtCtx = n => !n ? "—" : n >= 1e6 ? (n / 1e6).toFixed(1).replace(/\.0$/, "") + "M" : Math.round(n / 1000) + "K";
+function modelSheetWidth() { // the settings sheet takes the whole window while a model table is open
+  const sheet = $("#settings .sheet");
+  if (sheet) sheet.classList.toggle("wide", !!document.querySelector("#providerList .model-panel:not(.hidden)"));
+}
 async function toggleModelCards(p, panel, refresh) {
-  if (!refresh && !panel.classList.contains("hidden")) { show(panel, false); return; }
-  show(panel, true);
+  panel.classList.add("model-panel");
+  if (!refresh && !panel.classList.contains("hidden")) { show(panel, false); modelSheetWidth(); return; }
+  show(panel, true); modelSheetWidth();
   panel.replaceChildren(h("div", { class: "muted small", text: "Loading models…" }));
   let data;
   const fxP = usdToman();
@@ -894,8 +900,8 @@ async function toggleModelCards(p, panel, refresh) {
       case "default": return isDefault(m) ? 0 : 1;
       case "model": return m.model.toLowerCase();
       case "tags": return (m.tags || []).length ? -(m.tags || []).length : null;
-      case "tin": return m.input == null || !o.rate ? null : m.input * o.rate;
-      case "tout": return m.output == null || !o.rate ? null : m.output * o.rate;
+      case "peak": return m.peak_in == null ? null : m.peak_in;
+      case "rank": return m.rank || (m.pinned ? 0.5 : null);
       case "context": return m.context || null;
       case "tools": return m.tools == null ? null : m.tools ? 0 : 1;
       case "status": return m.status === "ok" ? m.latency_ms : m.status === "fail" ? 1e12 : null;
@@ -906,6 +912,7 @@ async function toggleModelCards(p, panel, refresh) {
   try { sort = Object.assign(sort, JSON.parse(localStorage.getItem("sark.modelTableSort") || "{}")); } catch (e) { /* default */ }
   const filter = h("input", { type: "search", placeholder: "Search name or id…", dir: "ltr" });
   const useSel = h("select", { title: "Good for" }, ...["all", "cheap", "fast", "image", "tools", "thinking"].map(v => h("option", { value: v, text: v === "all" ? "All uses" : v })));
+  const sortSel = h("select", { title: "Sort" }, ...MT_SORTS.map(([v, t]) => h("option", { value: v, text: "Sort: " + t })));
   const curSel = h("select", { title: "Currency" }, h("option", { value: "usd", text: "$" }), h("option", { value: "toman", text: "Toman" }), h("option", { value: "both", text: "$ + Toman" }));
   curSel.value = localStorage.getItem("sark.modelCurrency") || "both";
   const onlyActive = h("input", { type: "checkbox" }), onlyWorking = h("input", { type: "checkbox" });
@@ -915,7 +922,8 @@ async function toggleModelCards(p, panel, refresh) {
     sort = sort.k === c.k ? { k: c.k, dir: -sort.dir } : { k: c.k, dir: 1 };
     localStorage.setItem("sark.modelTableSort", JSON.stringify(sort)); apply();
   } }, c.t, h("span", { class: "sort-ind" })));
-  const table = h("table", { class: "model-table cur-" + curSel.value, dir: "ltr" }, h("thead", {}, h("tr", {}, ...ths)), tbody);
+  o.cur = curSel.value;
+  const table = h("table", { class: "model-table", dir: "ltr" }, h("thead", {}, h("tr", {}, ...ths)), tbody);
   Object.assign(o, { isDefault, onChange: () => updateCount(), onDefault: () => rows.forEach(r => r.paint()) });
   const rows = models.map(m => modelRow(p, m, o));
   function updateCount() {
@@ -938,12 +946,14 @@ async function toggleModelCards(p, panel, refresh) {
     rows.forEach((r, i) => { const m = models[i];
       show(r, (!q || m.model.toLowerCase().includes(q) || (m.name || "").toLowerCase().includes(q)) && (use === "all" || (m.tags || []).includes(use))
         && (!onlyActive.checked || m.enabled) && (!onlyWorking.checked || m.status === "ok")); });
+    sortSel.value = MT_SORTS.some(([v]) => v === sort.k) ? sort.k : "";
     ths.forEach(th => { const on = th.dataset.k === sort.k; th.classList.toggle("sorted", on); th.lastChild.textContent = on ? (sort.dir > 0 ? " ▲" : " ▼") : ""; });
     updateCount();
   }
   filter.addEventListener("input", apply);
   for (const el of [useSel, onlyActive, onlyWorking]) el.addEventListener("change", apply);
-  curSel.addEventListener("change", () => { localStorage.setItem("sark.modelCurrency", curSel.value); table.className = "model-table cur-" + curSel.value; });
+  curSel.addEventListener("change", () => { localStorage.setItem("sark.modelCurrency", curSel.value); o.cur = curSel.value; rows.forEach(r => r.paint()); });
+  sortSel.addEventListener("change", () => { sort = { k: sortSel.value, dir: 1 }; localStorage.setItem("sark.modelTableSort", JSON.stringify(sort)); apply(); });
   const testVisible = h("button", { onclick: async () => {
     const vis = rows.filter(r => !r.classList.contains("hidden"));
     if (vis.length > 30 && !confirm(`Test ${vis.length} models? Each test is a tiny paid request.`)) return;
@@ -960,7 +970,9 @@ async function toggleModelCards(p, panel, refresh) {
   const paintFx = () => {
     fxNote.title = fx.from === "manual" ? "Manual rate (Settings > Pricing)" : fx.auto && fx.auto.source ? `${fx.auto.source}, ${new Date(fx.auto.at * 1000).toLocaleString()}` : "";
     fxNote.textContent = o.rate ? `1 $ = ${fmtN(Math.round(o.rate))} Toman${fx.from === "manual" ? " (manual)" : ""}` : "Toman rate: fetching…";
+    if (shop) fxNote.textContent = `${shop.provider} rate: ${fmtN(Math.round(shop.fx))} Toman/$ (its own Toman prices)` + (o.rate ? ` · others: 1 $ = ${fmtN(Math.round(o.rate))} Toman` : "");
   };
+  const shop = data.pricing && data.pricing.fx ? data.pricing : null;
   paintFx();
   if (!o.rate) setTimeout(async () => { // the server fetches it in the background on first use
     fxCache = null; fx = await usdToman();
@@ -969,11 +981,12 @@ async function toggleModelCards(p, panel, refresh) {
     else rows.forEach(r => r.paint());
   }, 4000);
   panel.replaceChildren(
-    h("div", { class: "row model-tools" }, filter, useSel, curSel,
+    h("div", { class: "row model-tools" }, filter, sortSel, useSel, curSel,
       h("label", { class: "inline small" }, onlyActive, " Only active"), h("label", { class: "inline small" }, onlyWorking, " Only working"),
       testVisible, activateWorking, h("button", { onclick: () => toggleModelCards(p, panel, true) }, "Refresh"), count),
-    h("div", { class: "row small mt-legend" }, fxNote, h("span", { class: "muted" }, "Price: ", h("b", { class: "src src-provider" }, "P"), " provider · ", h("b", { class: "src src-manual" }, "M"), " yours · ", h("b", { class: "src src-table" }, "T"), " pricing table · ", h("b", { class: "src src-unknown" }, "?"), " unknown (✎ to set)")),
+    h("div", { class: "row small mt-legend" }, fxNote, h("span", { class: "muted" }, "Price: ", h("b", { class: "src src-provider" }, "P"), " provider's own" + (data.pricing_url ? " (price list)" : "") + " · ", h("b", { class: "src src-manual" }, "M"), " yours · ", h("b", { class: "src src-table" }, "T"), " pricing table · ", h("b", { class: "src src-unknown" }, "?"), " unknown (✎ to set)")),
     data.error ? h("div", { class: "err-text small", text: "Couldn't load the model list: " + data.error }) : "",
+    data.pricing_error ? h("div", { class: "err-text small", text: `Couldn't read the price list (${data.pricing_url || ""}): ` + data.pricing_error }) : "",
     models.length ? h("div", { class: "model-table-wrap" }, table) : h("div", { class: "muted small", text: "No models. Check the API key, then Refresh." }));
   apply();
 }
@@ -986,25 +999,40 @@ function modelRow(p, m, o) {
   const c = Object.fromEntries(MT_COLS.map(col => [col.k, cell(col.k, col.c)]));
   const tr = h("tr", {}, ...MT_COLS.map(col => c[col.k]));
   c.active.append(act); c.default.append(def);
-  c.status.append(h("div", { class: "mt-status" }, status, testBtn));
-  const editable = () => m.price_from !== "provider";
+  const idBox = h("div", { class: "mt-idbox" });
+  c.model.append(h("div", { class: "mt-model" }, testBtn, status, idBox));
+  const editable = () => m.price_from !== "provider" && m.price_from !== "url";
+  const tm = (shopV, usdV) => shopV != null ? shopV : usdV == null || !o.rate ? null : usdV * o.rate;
+  const money = (usdV, tmV) => { // $ on top, Toman below (or just one, by the currency picker)
+    const u = fmtUsd(usdV), t = tmV == null ? "—" : fmtN(Math.round(tmV));
+    if (o.cur === "usd") return [u];
+    if (o.cur === "toman") return [t];
+    return [u, h("div", { class: "mt-tm", text: t })];
+  };
   tr.paint = () => {
     tr.classList.toggle("ok", m.status === "ok"); tr.classList.toggle("fail", m.status === "fail"); tr.classList.toggle("active", !!m.enabled);
     act.checked = !!m.enabled; def.checked = o.isDefault(m);
-    c.model.replaceChildren(h("div", { class: "mt-id", title: m.model, text: m.model }), m.name ? h("div", { class: "muted small mt-name", text: m.name }) : "");
+    idBox.replaceChildren(h("div", { class: "mt-id", title: m.model, text: m.model }), m.name ? h("div", { class: "muted small mt-name", title: m.name, text: m.name }) : "");
     c.tags.replaceChildren(...(m.tags || []).map(t => h("span", { class: "tag tag-" + t, text: t })));
     const [sl, st] = MT_SRC[m.price_from] || MT_SRC.unknown;
-    c.input.replaceChildren(fmtUsd(m.input), " ", h("b", { class: "src src-" + (m.price_from || "unknown"), title: st, text: sl }),
-      editable() ? h("button", { class: "icon mini-edit", title: "Set this model's price", onclick: editPrice }, "✎") : "");
-    c.output.textContent = fmtUsd(m.output); c.cached.textContent = fmtUsd(m.cached);
-    c.tin.textContent = m.input == null || !o.rate ? "—" : fmtN(Math.round(m.input * o.rate));
-    c.tout.textContent = m.output == null || !o.rate ? "—" : fmtN(Math.round(m.output * o.rate));
+    const [inU, ...inT] = money(m.input, tm(m.toman_in, m.input));
+    c.input.replaceChildren(h("div", {}, inU, " ", h("b", { class: "src src-" + (m.price_from || "unknown"), title: st, text: sl }),
+      editable() ? h("button", { class: "icon mini-edit", title: "Set this model's price", onclick: editPrice }, "✎") : ""), ...inT);
+    c.output.replaceChildren(...money(m.output, tm(m.toman_out, m.output)));
+    c.cached.replaceChildren(...money(m.cached, m.cached == null ? null : tm(null, m.cached)));
+    c.peak.replaceChildren();
+    if (m.peak_in != null) {
+      const pu = `${fmtUsd(m.peak_in)} / ${fmtUsd(m.peak_out)}`;
+      const pt = m.peak_toman_in != null ? `${fmtN(Math.round(m.peak_toman_in))} / ${fmtN(Math.round(m.peak_toman_out))}` : o.rate ? `${fmtN(Math.round(m.peak_in * o.rate))} / ${fmtN(Math.round(m.peak_out * o.rate))}` : "—";
+      c.peak.title = "Busy-hour maximum price (cost accounting uses the normal price)";
+      c.peak.append(...(o.cur === "usd" ? [pu] : o.cur === "toman" ? [pt] : [pu, h("div", { class: "mt-tm", text: pt })]));
+    }
     c.context.textContent = fmtCtx(m.context);
     c.tools.textContent = m.tools == null ? "?" : m.tools ? "yes" : "no";
     c.tools.className = m.tools == null ? "muted" : m.tools ? "ok-text" : "";
     status.className = "small " + (m.status === "ok" ? "ok-text" : m.status === "fail" ? "err-text" : "muted");
-    status.textContent = m.status === "ok" ? `✓ ${(m.latency_ms / 1000).toFixed(1)} s` : m.status === "fail" ? "✗ failed" : (m.listed === false ? "not listed" : "not tested");
-    status.title = m.error || "";
+    status.textContent = m.status === "ok" ? `✓ ${(m.latency_ms / 1000).toFixed(1)}s` : m.status === "fail" ? "✗ fail" : (m.listed === false ? "unlisted" : "–");
+    status.title = m.error || (m.status ? "" : m.listed === false ? "The provider no longer lists this model" : "Not tested yet");
   };
   function editPrice() {
     if (tr.nextSibling && tr.nextSibling.classList && tr.nextSibling.classList.contains("mt-edit")) { tr.nextSibling.remove(); return; }
@@ -1056,7 +1084,8 @@ function modelRow(p, m, o) {
 function editProvider(p) {
   const f = $("#providerForm");
   f.id.value = p ? p.id : ""; f.name.value = p ? p.name : ""; f.kind.value = p ? p.kind : "anthropic";
-  f.base_url.value = p ? p.base_url : ""; f.api_key.value = "";
+  f.base_url.value = p ? p.base_url : ""; f.api_key.value = ""; f.pricing_url.value = p ? p.pricing_url || "" : "";
+  autoPricingURL();
   fillModelSelect(f.default_model, [], p ? p.default_model : "", "— press Load models —");
   if (p) providerModelList(p.id).then(ms => { if (f.id.value === String(p.id)) fillModelSelect(f.default_model, ms, f.default_model.value === OTHER ? "" : f.default_model.value); });
   f.api_key.placeholder = p && p.has_key ? "•••• saved (leave empty to keep)" : "";
@@ -1082,11 +1111,22 @@ $("#providerFetchModels").addEventListener("click", async () => {
   } catch (err) { msg.textContent = "✗ " + err.message; }
 });
 $("#providerForm").kind.addEventListener("change", updateBasePlaceholder);
+// AiPrime publishes its prices at {origin}/public/models: prefill the field.
+function autoPricingURL() {
+  const f = $("#providerForm");
+  let host = "";
+  try { host = new URL(f.base_url.value.trim()).host.toLowerCase(); } catch (e) { /* not a URL yet */ }
+  const auto = /(^|\.)aiprime\.shop$/.test(host.replace(/:\d+$/, "")) ? `https://${host}/public/models` : "";
+  if (auto && (!f.pricing_url.value || f.pricing_url.dataset.auto === "1")) { f.pricing_url.value = auto; f.pricing_url.dataset.auto = "1"; }
+  else if (!auto && f.pricing_url.dataset.auto === "1") { f.pricing_url.value = ""; f.pricing_url.dataset.auto = ""; }
+}
+$("#providerForm").base_url.addEventListener("input", autoPricingURL);
+$("#providerForm").pricing_url.addEventListener("input", e => { e.target.dataset.auto = ""; });
 $("#providerReset").addEventListener("click", () => editProvider(null));
 $("#providerForm").addEventListener("submit", async e => {
   e.preventDefault();
   const f = e.target;
-  const body = { name: f.name.value, kind: f.kind.value, base_url: f.base_url.value, api_key: f.api_key.value, default_model: f.default_model.value === OTHER ? "" : f.default_model.value };
+  const body = { name: f.name.value, kind: f.kind.value, base_url: f.base_url.value, api_key: f.api_key.value, default_model: f.default_model.value === OTHER ? "" : f.default_model.value, pricing_url: f.pricing_url.value };
   try {
     await api(f.id.value ? "PUT" : "POST", "/api/providers" + (f.id.value ? "/" + f.id.value : ""), body);
     $("#providerMsg").textContent = "Saved."; editProvider(null); await loadAll(); renderProviders();

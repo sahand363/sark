@@ -275,9 +275,10 @@ label.inline input { width: auto; }
 .model-tools select { width: auto; border-radius: var(--pill); }
 .model-tools input[type=search] { flex: 1 1 200px; }
 .mt-legend { gap: 14px; }
-.model-table-wrap { width: 100%; max-height: 65vh; overflow: auto; border: 1px solid var(--glass-border); border-radius: 16px; background: var(--glass-strong); direction: ltr; }
+.sheet.wide { width: calc(100vw - 24px); height: calc(100vh - 24px); max-width: none; border-radius: 22px; transition: width .2s; }
+.model-table-wrap { width: 100%; max-height: 70vh; overflow: auto; border: 1px solid var(--glass-border); border-radius: 16px; background: var(--glass-strong); direction: ltr; }
 .model-table { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 12.5px; text-align: left; }
-.model-table th, .model-table td { padding: 6px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; white-space: nowrap; text-align: left; }
+.model-table th, .model-table td { padding: 5px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; white-space: nowrap; text-align: left; }
 .model-table thead th { position: sticky; top: 0; z-index: 1; background: var(--glass-strong); backdrop-filter: blur(12px); font-weight: 600; font-size: 11.5px; color: var(--muted); cursor: pointer; user-select: none; }
 .model-table th.sorted { color: var(--fg); }
 .model-table th.num, .model-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
@@ -291,8 +292,21 @@ label.inline input { width: auto; }
 .model-table tr.testing { opacity: .6; }
 .model-table tr.mt-edit td { background: color-mix(in srgb, var(--link) 6%, transparent); white-space: normal; }
 .model-table tr.mt-edit input { width: 7em; }
-.model-table.cur-usd .tm, .model-table.cur-toman .usd { display: none; }
-.mt-status { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+/* sticky left columns: Active, Default, Model (with Test + status) */
+.model-table .stick { position: sticky; z-index: 1; background: var(--glass-strong); }
+.model-table thead th.stick { z-index: 3; }
+.model-table .s1 { left: 0; width: 52px; min-width: 52px; max-width: 52px; }
+.model-table .s2 { left: 52px; width: 38px; min-width: 38px; max-width: 38px; }
+.model-table .s3 { left: 90px; min-width: 260px; box-shadow: inset -1px 0 0 var(--border); }
+.model-table tbody td.stick { background: var(--bg); }
+.model-table tr.active td.stick { background: color-mix(in srgb, var(--link) 8%, var(--bg, #fff)); }
+.model-table .mt-model { display: flex; align-items: center; gap: 6px; }
+.model-table .mt-model > span { min-width: 46px; font-size: 11px; }
+.model-table .mt-idbox { min-width: 0; flex: 1; }
+.model-table .mt-id, .model-table .mt-name { max-width: min(420px, 24vw); }
+.model-table .mt-tm { font-size: 10.5px; color: var(--muted); line-height: 1.2; }
+.model-table td[data-k=tags] { white-space: normal; min-width: 170px; max-width: 220px; }
+.model-table .tag { margin-bottom: 2px; }
 .model-table button.mini, .mt-edit button.mini { padding: 2px 10px; font-size: 11.5px; }
 .model-table button.icon.mini-edit { padding: 0 3px; margin-inline-start: 2px; font-size: 11px; line-height: 1.4; width: auto; height: auto; min-width: 0; min-height: 0; background: transparent; border: 1px solid var(--border); border-radius: 6px; box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none; }
 .tag { display: inline-block; padding: 1px 7px; margin-inline-end: 4px; border-radius: var(--pill); font-size: 10.5px; background: color-mix(in srgb, var(--muted) 16%, transparent); }
@@ -433,6 +447,11 @@ h1.brand .logo { width: 40px; height: 40px; }
   .mem { flex-wrap: wrap; }
   .mem input { flex: 1 0 100%; }
   #tab-pricing { overflow-x: auto; }
+  .sheet.wide { width: 100vw; height: 100dvh; border-radius: 0; }
+  /* phone: only the Model cell (with Test) stays pinned, so data has room */
+  .model-table .s1, .model-table .s2 { position: static; }
+  .model-table .s3 { left: 0; min-width: 170px; max-width: 190px; }
+  .model-table .mt-id, .model-table .mt-name { max-width: 110px; }
   table.pricing { min-width: 560px; }
   .seg { margin-left: 6px; }
   .proj-head, .project-head { flex-wrap: wrap; }

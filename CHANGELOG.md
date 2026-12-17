@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.3.6 — 2026-12-17
+
+### Added
+- **Provider's own published prices.** Providers have an optional **Pricing URL** (provider form). For `api.aiprime.shop` it is filled in automatically (`https://api.aiprime.shop/public/models`); for other OpenAI-compatible providers with no URL set, `{origin}/public/models` is tried and used only when it answers in the AiPrime shape. The list is fetched on the server (exit-proxy rules apply, like the Toman rate), cached 1 h (a failed fetch keeps the last good list and retries after 5 min). Parsed: `usd_per_1m` (input/output/cached_input), `toman_per_1m`, `busy_max_usd_per_1m` / `busy_max_toman_per_1m` (peak), `context_window`, `capabilities`, `name`, `rank`, `pinned`, top-level `fx_toman_per_usd`; an OpenRouter-style `/models` list (per-token `pricing`) works too.
+- Model table: shows the shop's own Toman prices (not converted with our rate) and its rate in the header line ("AiPrime rate: 294,000 Toman/$"); models without shop Toman prices still use our rate. New **Peak in / out /1M** column (busy-hour maximum; blank when the shop gives none). Tags from capabilities (vision → image, reasoning → thinking; tools only when listed). New sort menu incl. **Popular (provider rank)**.
+
+### Changed
+- **Price priority** (table and cost accounting): your exact entry in Settings > Pricing (**M**, an entry you added or a built-in you changed) > provider's price list (**P**) > prices in the provider's `/models` (**P**) > pricing-table prefix match (**T**) > unknown. An untouched built-in entry (e.g. `gpt-4o`) no longer counts as "yours". Prices from the price list are not editable with ✎ (set an exact entry in Settings > Pricing to override).
+- **Cost per chat** uses the provider's price list for that provider's models (normal price, never peak), and the **context window** comes from its `context_window`, so summarization is sized against the real window.
+- **Model table layout**: the settings sheet takes the whole window while a model table is open; $ and Toman share one cell (Toman in small text under $; or only one, by the currency picker); Test button and status sit next to the model name; Active / Default / Model columns and the header are sticky. All columns fit without sideways scrolling at 1366 px and wider; on phones only the Model cell stays pinned.
+
 ## v0.3.5 — 2026-12-17
 
 ### Added
