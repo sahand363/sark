@@ -46,6 +46,7 @@
 
   <main id="main" class="main">
     <div id="empty" class="empty">
+      <button class="icon only-mobile empty-menu" data-toggle-sidebar title="Chats" aria-label="Open the chat list">☰</button>
       <div>
         <h2 data-appname>agent</h2>
         <p class="muted">Start a new chat or pick one from the sidebar.</p>
@@ -55,7 +56,7 @@
     <!-- Project view -->
     <section id="projectView" class="project-view hidden">
       <header class="chat-head">
-        <button class="icon only-mobile" data-toggle-sidebar>☰</button>
+        <button class="icon only-mobile" data-toggle-sidebar title="Chats" aria-label="Open the chat list">☰</button>
         <strong id="projectTitle">Project</strong>
         <div class="seg" id="projectTabs">
           <button type="button" data-ptab="files" class="on">📁 Files</button>
@@ -124,7 +125,7 @@
     <!-- Chat view -->
     <section id="chatView" class="chat-view hidden">
       <header class="chat-head">
-        <button class="icon only-mobile" data-toggle-sidebar>☰</button>
+        <button class="icon only-mobile" data-toggle-sidebar title="Chats" aria-label="Open the chat list">☰</button>
         <input id="chatTitle" class="title-input" dir="auto" title="Rename">
         <span class="spacer"></span>
         <button id="workingBtn" class="working hidden" title="What sark is doing — open Behind the scenes"><span class="pulse"></span><span class="wl-text">Thinking</span><span class="wl-count muted"></span></button>
@@ -153,15 +154,18 @@
       <div id="attachList" class="attach-list hidden"></div>
       <form id="composer" class="composer">
         <input type="file" id="fileInput" multiple class="hidden">
-        <button type="button" id="btnAttach" class="attach-btn" title="Attach images or text files (you can also paste or drop them)"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.4 11.1l-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"/></svg></button>
-        <textarea id="input" rows="1" dir="auto" placeholder="Message… (Enter to send, Shift+Enter for a new line)"></textarea>
+        <button type="button" id="btnAttach" class="attach-btn" title="Attach images or text files (you can also paste or drop them)" aria-label="Attach files"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.4 11.1l-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"/></svg></button>
+        <textarea id="input" rows="1" dir="auto" placeholder="Message… (Enter to send, Shift+Enter for a new line)" aria-label="Message"></textarea>
         <div class="composer-actions">
-          <button type="submit" class="primary" id="btnSend">Send</button>
-          <button type="button" id="btnInterrupt" class="hidden" title="Stop only the current step (e.g. a long command) so the agent reads your new message now">Interrupt step</button>
-          <button type="button" id="btnPause" class="hidden">Pause</button>
-          <button type="button" id="btnStop" class="danger hidden">Stop</button>
-          <button type="button" id="btnResume" class="hidden">Resume</button>
+          <!-- phones: labels hide, buttons become icons; Interrupt/Pause/Resume move into the ⋯ menu -->
+          <button type="button" id="btnComposerMore" class="cbtn more hidden" title="More actions" aria-label="More actions" aria-haspopup="menu" aria-expanded="false" aria-controls="composerMenu"><span class="ci" aria-hidden="true">⋯</span></button>
+          <button type="submit" class="primary cbtn" id="btnSend" aria-label="Send"><span class="ci" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg></span><span class="cl">Send</span></button>
+          <button type="button" id="btnInterrupt" class="hidden cbtn secondary" title="Stop only the current step (e.g. a long command) so the agent reads your new message now" aria-label="Interrupt step"><span class="ci" aria-hidden="true">⤼</span><span class="cl">Interrupt step</span></button>
+          <button type="button" id="btnPause" class="hidden cbtn secondary" title="Pause after the current step" aria-label="Pause"><span class="ci" aria-hidden="true">❚❚</span><span class="cl">Pause</span></button>
+          <button type="button" id="btnStop" class="danger hidden cbtn" title="Stop now" aria-label="Stop"><span class="ci" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 14 14"><rect x="1" y="1" width="12" height="12" rx="2.5" fill="currentColor"/></svg></span><span class="cl">Stop</span></button>
+          <button type="button" id="btnResume" class="hidden cbtn secondary" title="Continue the task" aria-label="Resume"><span class="ci" aria-hidden="true">▶</span><span class="cl">Resume</span></button>
         </div>
+        <div id="composerMenu" class="composer-menu hidden" role="menu" aria-label="More actions"></div>
       </form>
     </section>
   </main>
@@ -189,14 +193,15 @@
         <button data-tab="servers">Servers</button>
         <button data-tab="memory">Memory</button>
         <button data-tab="github">GitHub</button>
-        <button data-tab="browser">Browser</button>
+        <button data-tab="browser">Browser &amp; PCs</button>
+        <button data-tab="node" class="hidden" id="tabBtnNode">Online server</button>
         <button data-tab="exitproxy">Exit proxy</button>
         <button data-tab="telegram">Telegram</button>
         <button data-tab="persona">Persona bot</button>
         <button data-tab="pricing">Pricing</button>
       </nav>
       <span class="spacer"></span>
-      <button class="icon" id="btnCloseSettings">✕</button>
+      <button class="icon" id="btnCloseSettings" title="Close" aria-label="Close settings">✕</button>
     </header>
 
     <div class="tab" id="tab-general">
@@ -302,17 +307,20 @@
               <option value="anthropic">Anthropic (native API)</option>
               <option value="openai">OpenAI</option>
               <option value="gemini">Google Gemini</option>
-              <option value="openai_compat">OpenAI-compatible (OpenRouter, Ollama, vLLM…)</option>
+              <option value="openai_compat">OpenAI-compatible (OpenRouter, Ollama, vLLM, LM Studio…)</option>
+              <option value="pc_node">PC node (LM Studio on your PC via sark desktop)</option>
             </select>
           </label>
-          <label>Base URL<input name="base_url" dir="ltr" placeholder="default"></label>
-          <label>API key<input name="api_key" type="password" autocomplete="new-password" dir="ltr"></label>
+          <label id="providerBaseLabel">Base URL<input name="base_url" dir="ltr" placeholder="default"></label>
+          <label id="providerNodeLabel" class="hidden">PC<select id="providerNodePick" dir="auto"></select></label>
+          <label id="providerKeyLabel">API key<input name="api_key" type="password" autocomplete="new-password" dir="ltr"></label>
           <label>Pricing URL <span class="muted small">(optional: the provider's public price list)</span><input name="pricing_url" dir="ltr" placeholder="e.g. https://api.aiprime.shop/public/models"></label>
           <label>Default model
             <span class="row nowrap"><select name="default_model" dir="ltr"></select><button type="button" id="providerFetchModels">Load models</button></span>
           </label>
         </div>
-        <div class="row"><button class="primary" type="submit">Save</button><button type="button" class="ghost" id="providerReset">Clear form</button><span class="muted small" id="providerMsg"></span></div>
+        <div class="row"><button class="primary" type="submit">Save</button><button type="button" class="ghost" id="providerReset">Clear form</button><button type="button" class="hidden" id="btnDetectLMS">Detect LM Studio</button><span class="muted small" id="providerMsg"></span></div>
+        <p class="muted small hidden" id="providerNodeHint">The model list and chats go through the paired PC to its local model server (LM Studio). The PC must be online with “Offer my local models” on (sark desktop → Settings → Online server). In LM Studio set the model's Context Length to 32k or more.</p>
       </form>
     </div>
 
@@ -457,17 +465,23 @@
 
     <div class="tab hidden" id="tab-browser">
       <div class="card form">
-        <h3>Your PCs (Chrome extension)</h3>
+        <h3>Your PCs (Chrome extension, sark desktop)</h3>
+        <p class="muted small"><b>sark desktop</b> (sark.exe on Windows) links your PC to this panel: its local models (LM Studio) become a provider (“PC node”) and the agent gets pc_list / pc_read / pc_write / pc_search (and pc_run if you allow it there) for folders you share on that PC. Press <b>Pair a PC</b> and enter the code in sark desktop → Settings → Online server.</p>
         <p class="muted small">With the sark Chrome extension the agent can use Chrome on your own computer — with your logins and your own internet — in its own orange <b>sark</b> tab group, only when you allow it. The server's headless Chromium stays the default.</p>
         <div id="devList" class="dev-list"></div>
         <div class="row">
-          <button type="button" class="primary" id="btnPairDevice">Pair a device</button>
+          <button type="button" class="primary" id="btnPairDevice">Pair Chrome</button>
+          <button type="button" class="primary" id="btnPairNode">Pair a PC (sark desktop)</button>
           <a class="button" id="extDownload" href="/api/extension.zip" download>⬇ Download the Chrome extension (.zip)</a>
           <span class="muted small" id="devMsg"></span>
         </div>
         <div id="pairBox" class="pair-box hidden">
           <p>Pairing code: <b class="code" dir="ltr" id="pairCode"></b> <span class="muted small" id="pairExp"></span> <button type="button" class="ghost" id="btnPairCancel">Cancel</button></p>
-          <ol class="small">
+          <ol class="small hidden" id="pairStepsNode">
+            <li>On the PC, run <b>sark.exe</b> (it opens its own panel in the browser).</li>
+            <li>There open Settings → <b>Online server</b>, enter this panel's address <code dir="ltr" class="pairUrl"></code>, this code and a name for the PC, and press Pair.</li>
+          </ol>
+          <ol class="small" id="pairStepsChrome">
             <li>Unzip the extension, open <code>chrome://extensions</code>, turn on <b>Developer mode</b>, click <b>Load unpacked</b> and pick the <code>sark-chrome-extension</code> folder.</li>
             <li>Click the sark icon in Chrome and enter the panel address <code dir="ltr" id="pairPanelUrl"></code>, this code and a name for the PC.</li>
           </ol>
@@ -547,6 +561,53 @@
         <div class="row nowrap"><pre class="ep-cmd" id="epFallback" dir="ltr"></pre><button type="button" class="ghost" data-copy="epFallback">Copy</button></div>
         <p class="muted small">Then come back here, choose “Only listed sites” or “All browsing”, save and press <b>Test</b>: it shows the IP websites see. To remove the proxy from that server later run <code id="epUninstall" dir="ltr"></code> there.</p>
       </div>
+    </div>
+
+    <div class="tab hidden" id="tab-node">
+      <form id="nodeForm" class="card form">
+        <h3>Online server</h3>
+        <p class="muted small">Link this PC to your online sark panel. This PC connects out to it (the server never needs to reach your PC), so it works behind a phone hotspot or VPN. The online agent then can use the local models and the folders you share below. Nothing else on this PC is reachable.</p>
+        <p><span class="bdot" id="nodeDot"></span> <b id="nodeState">…</b> <span class="muted small" id="nodeErr" dir="auto"></span></p>
+        <div class="grid2">
+          <label>Online panel address<input name="server_url" dir="ltr" placeholder="https://your-server:8686"></label>
+          <label>Name of this PC (shown online)<input name="name" dir="auto"></label>
+          <label>Pairing code (online panel → Settings → Browser &amp; PCs → Pair a PC)<input name="code" dir="ltr" placeholder="ABCD-2345" autocomplete="off"></label>
+          <label class="check"><input type="checkbox" name="insecure_tls"> The online panel uses a self-signed certificate</label>
+        </div>
+        <div class="row"><button type="button" class="primary" id="btnNodePair">Pair</button><label class="check"><input type="checkbox" name="enabled"> Connected (turn off to go offline)</label><button type="button" class="danger" id="btnNodeUnpair">Unpair</button></div>
+        <h3>Local models</h3>
+        <label class="check"><input type="checkbox" name="models"> Offer my local models (LM Studio) to the online panel</label>
+        <label>Model server on this PC<input name="model_url" dir="ltr" placeholder="http://localhost:1234/v1"></label>
+        <p class="muted small">Only this address on this PC (localhost) is used, and only for model lists and chat completions. In LM Studio: Developer → Start server, and set the model's Context Length to 32k or more.</p>
+        <h3>Shared folders</h3>
+        <div id="nodeFolders" class="list"></div>
+        <div class="row nowrap"><input id="nodeFolderAdd" dir="ltr" placeholder="C:\Users\you\Documents\project"><button type="button" id="btnNodeFolderAdd">Add folder</button></div>
+        <p class="muted small">Paste a folder path (in Explorer: Shift + right-click the folder → Copy as path). Each folder is read-only unless you tick “can write”. Links and “..” cannot lead outside a shared folder.</p>
+        <h3>Running commands</h3>
+        <label>Let the online agent run commands in shared read-write folders (pc_run)
+          <select name="run">
+            <option value="off">Off (default)</option>
+            <option value="ask">Ask me in the online chat for every command</option>
+            <option value="allow">Allow without asking</option>
+          </select>
+        </label>
+        <p class="muted small warn-text">Commands are not sandboxed: a command can reach the whole PC with your user's rights, not only the shared folder. Keep this off unless you need it.</p>
+        <div class="row"><button class="primary" type="submit">Save</button><span class="muted small" id="nodeMsg"></span></div>
+      </form>
+      <form id="syncForm" class="card form" onsubmit="return false">
+        <h3>Sync with the online panel</h3>
+        <p class="muted small">Keeps this app and the online panel the same: chats in both places, and the online panel's models usable here (the server calls them with its own keys and counts their cost). A chat runs on one side at a time.</p>
+        <p><b id="syncState">…</b> <span class="muted small" id="syncInfo"></span> <span class="muted small warn-text" id="syncErr" dir="auto"></span></p>
+        <label class="check"><input type="checkbox" name="enabled"> Sync (on by default after pairing)</label>
+        <div class="grid2">
+          <label class="check"><input type="checkbox" name="chats"> Chats, messages and projects</label>
+          <label class="check"><input type="checkbox" name="settings"> Settings, prices and the model table</label>
+          <label class="check"><input type="checkbox" name="providers"> Providers (without API keys)</label>
+          <label class="check"><input type="checkbox" name="keys"> Also sync API keys</label>
+        </div>
+        <p class="muted small">Never synced: the admin password, sign-in sessions, pairing tokens, the desktop key, exit-proxy and Telegram secrets, allowed folders, approval modes and other server-only settings. Your LM Studio provider stays on this PC (online it is this PC's provider).</p>
+        <div class="row"><button type="button" class="primary" id="btnSyncNow">Sync now</button></div>
+      </form>
     </div>
 
     <div class="tab hidden" id="tab-pricing">

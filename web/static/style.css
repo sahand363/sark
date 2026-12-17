@@ -413,7 +413,6 @@ h1.brand .logo { width: 40px; height: 40px; }
 }
 
 /* ---------- phones ---------- */
-.composer { padding-bottom: max(0px, env(safe-area-inset-bottom)); }
 @media (max-width: 640px) {
   body { font-size: 15px; }
   .chat-head { flex-wrap: nowrap; padding: 10px 10px 4px; gap: 6px; }
@@ -508,3 +507,106 @@ a.button:hover { background: var(--glass-strong); }
 .pair-box { padding: 10px 14px; border-radius: 12px; border: 1px dashed var(--accent); margin-top: 8px; }
 .pair-box .code { font-size: 20px; letter-spacing: 3px; font-family: ui-monospace, monospace; }
 .warn-text { color: var(--warn); }
+
+/* ---------- v0.3.7: phones, everything fits the screen width ---------- */
+.composer { position: relative; margin-bottom: max(18px, env(safe-area-inset-bottom)); }
+.composer .ci { display: none; }
+.cbtn .ci svg { display: block; }
+#btnComposerMore { display: none; }
+.composer-menu {
+  position: absolute; bottom: calc(100% + 6px); inset-inline-end: 8px; z-index: 4; min-width: 190px;
+  display: flex; flex-direction: column; gap: 2px; padding: 6px; border-radius: 18px;
+  background: var(--bg); border: 1px solid var(--border); box-shadow: var(--shadow);
+}
+.composer-menu.hidden { display: none; }
+.composer-menu button { display: flex; align-items: center; gap: 10px; justify-content: flex-start; text-align: start; border-radius: 12px; background: transparent; border-color: transparent; box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none; padding: 10px 12px; }
+.composer-menu button:hover, .composer-menu button:focus-visible { background: var(--glass-soft); }
+.composer-menu .ci { display: inline-block; width: 1.4em; text-align: center; }
+/* long words, URLs and code never widen a bubble; code blocks scroll inside */
+.msg .body, .msg .streaming, .approval, .notice, .banner, .plan, .list-item .meta { overflow-wrap: anywhere; min-width: 0; }
+.msg .body pre, .msg .streaming pre { max-width: 100%; white-space: pre; overflow-wrap: normal; }
+.msg .body pre code { overflow-wrap: normal; }
+.msg .body img { max-width: 100%; height: auto; }
+.notice { max-width: 100%; }
+.tool > summary { min-width: 0; }
+.tool .tname { flex: none; }
+.empty { position: relative; }
+.empty-menu { position: absolute; top: max(10px, env(safe-area-inset-top)); inset-inline-start: 10px; }
+.sheet .tab { min-width: 0; }
+/* the sandbox warning bar sits above the app instead of pushing the composer off screen */
+body:has(> #sandboxBanner) { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+body:has(> #sandboxBanner) > .app { flex: 1 1 0; min-height: 0; height: auto; }
+#sandboxBanner { flex: none; max-height: calc(4.8em + 12px); overflow-y: auto; overflow-wrap: anywhere; }
+.tab > *, .tab .card, .tab form { min-width: 0; max-width: 100%; }
+
+@media (max-width: 900px) {
+  .composer { margin-bottom: max(10px, env(safe-area-inset-bottom)); }
+  [dir="rtl"] .trace { margin: 0; }
+}
+@media (max-width: 640px) {
+  .app { height: 100dvh; padding-top: env(safe-area-inset-top); }
+  /* chat header: title gets the room; delete lives behind ⋯ */
+  .chat-head { padding-inline: max(10px, env(safe-area-inset-left)) max(10px, env(safe-area-inset-right)); }
+  .chat-head .icon { width: 38px; height: 38px; flex: none; }
+  #btnChatDelete { display: none; }
+  .chat-view.more-open #btnChatDelete { display: inline-grid; order: 11; }
+  .chat-head .title-input { flex: 1 1 0; min-width: 64px; }
+  .working { flex: 0 1 auto; min-width: 0; max-width: 38vw; }
+  .working .wl-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #chatState.running { display: none; }
+  .chat-view.more-open .model-bar { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .chat-view.more-open .model-bar > * { min-width: 0; }
+  .browser-chip { grid-column: 1 / -1; min-width: 0; }
+  .browser-chip select { max-width: none; flex: 1; min-width: 0; }
+  .msg.user { max-width: 88%; }
+  .msg.assistant { max-width: 100%; }
+  .msg.user .body { padding: 10px 16px; border-radius: 22px; }
+  .msg.assistant > .body, .msg.assistant > .streaming { padding: 12px 16px; border-radius: 22px; }
+  .approval .row button, .approval button { flex: 0 1 auto; }
+  .attach-list, .plan { margin-inline: 10px; }
+  .attach-chip { max-width: 100%; min-width: 0; }
+  .banner { width: calc(100% - 16px); }
+
+  /* composer: text on its own row, one row of round icon buttons under it */
+  .composer, [dir="rtl"] .composer {
+    flex-wrap: wrap; align-items: center; gap: 4px 6px; width: auto;
+    margin: 0 max(6px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(6px, env(safe-area-inset-left));
+    padding: 6px; border-radius: 22px;
+  }
+  .composer textarea { flex: 1 0 100%; order: -1; min-height: 42px; padding: 9px 10px 4px; max-height: 33dvh; }
+  .composer .attach-btn { width: 40px; height: 40px; padding: 0; display: inline-grid; place-items: center; }
+  .composer-actions { margin-inline-start: auto; gap: 6px; flex-wrap: nowrap; min-width: 0; }
+  .composer-actions .cl { display: none; }
+  .composer-actions .ci { display: inline-grid; place-items: center; line-height: 1; }
+  .composer-actions .cbtn { width: 40px; height: 40px; min-width: 40px; padding: 0; display: inline-grid; place-items: center; border-radius: 50%; font-size: 15px; }
+  .composer-actions .cbtn.hidden, .composer-actions .secondary { display: none !important; }
+  #btnComposerMore { display: inline-grid; font-size: 20px; position: relative; }
+  #btnComposerMore.hidden { display: none !important; }
+  #btnComposerMore.dot::after { content: ""; position: absolute; top: 6px; inset-inline-end: 6px; width: 7px; height: 7px; border-radius: 50%; background: var(--link); }
+  #btnComposerMore { order: 1; } #btnStop { order: 2; } #btnSend { order: 3; min-width: 40px; }
+  #btnStop { color: var(--danger); }
+
+  /* settings */
+  .sheet-head { padding-inline: max(12px, env(safe-area-inset-left)) max(12px, env(safe-area-inset-right)); }
+  .sheet-head .tabs { flex-wrap: nowrap; border-radius: 18px; min-width: 0; overscroll-behavior-x: contain; scroll-snap-type: x proximity; }
+  .sheet-head .tabs button { scroll-snap-align: start; padding: 6px 12px; }
+  .tab { padding-bottom: max(12px, env(safe-area-inset-bottom)) !important; }
+  .tab .card { padding: 14px; border-radius: 20px; }
+  .list-item { padding: 10px 12px; }
+  .list-item .meta { min-width: 0; flex: 1 1 100%; }
+  .row > input, .row > select { min-width: 0; }
+  .model-tools input[type=search] { max-width: none; flex: 1 1 100%; }
+  .model-table-wrap { max-height: 60dvh; }
+  .hi-row code { overflow-wrap: anywhere; }
+  .dev-row > * { min-width: 0; overflow-wrap: anywhere; }
+  .pb-msg { max-width: 92%; }
+  .seg { margin-left: 0; }
+  #projectTitle { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .project-view .chat-head { flex-wrap: wrap; }
+  .files-pane { padding: 0 8px 8px; }
+  .narrow { width: calc(100% - 16px); margin: 12px auto; }
+  .login-card { padding: 18px; }
+  #sandboxBanner:not(.open) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+  a.button, .tab button { max-width: 100%; white-space: normal; text-align: center; }
+  .tabs button { white-space: nowrap; }
+}

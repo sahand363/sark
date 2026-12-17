@@ -1,5 +1,57 @@
 # Changelog
 
+## v0.4.0 — 2026-12-18
+
+The Windows app: one program on the PC that works like the online panel and stays in sync with it.
+
+### Added
+- **Sync between sark desktop and the online panel** (desktop: *Settings > Online server > Sync*, on by default after pairing; checkboxes for chats / settings / providers, **Also sync API keys** off by default; status with last sync, items waiting, errors, and **Sync now**). The online panel shows each PC's last sync and its online-model use in *Settings > Browser & PCs*.
+  - **Chats and messages both ways**: stable uuids; messages append-only; chat title / model / provider / project / cost cap last-writer-wins by `updated_at` (ms); cost and token totals take the larger side; deletes are tombstones (a deleted chat never comes back). Projects sync without their local folder or SSH server.
+  - **Settings**: agent style, summarization, cost cap, steps, output tokens, default model and backups, custom instructions, context budget, memory switches, pricing table (manual prices), USD→Toman rate, and the model table (active models). On a new pairing the online panel's settings win the first sync.
+  - **Providers** without keys by default; with the opt-in their keys too (sent over the WSS link, stored encrypted on each side with its own key). On the PC a server provider without a key becomes an **Online server** provider (kind `online`, `server:<uuid>`); the server's `pc_node` provider for this PC maps to the PC's own LM Studio provider (no duplicate either way); the PC's LM Studio provider never goes online.
+  - Never synced: admin password, sessions, pairing tokens, `desktop.key`, exit-proxy secrets, Telegram/persona bot tokens and settings, allowed folders, approval modes, browser settings, GitHub token, SSH servers, memories.
+  - Mechanism: SQLite triggers record every change in `sync_changes` (per-kind sequence numbers) and deletes in `sync_tombstones`, so every write path syncs; the PC pulls then pushes per-kind batches (≤ 200 items / ~4 MB), applies them in one transaction, idempotently, tags applied changes with their origin (no echo), and saves its cursors after each batch (resumes after a dropped link). The first sync after pairing is a full one with progress. Existing databases upgrade in place (uuids backfilled, every row queued once).
+- **Online models on Windows**: the online panel's providers appear in the desktop's model picker next to LM Studio. Model lists and streamed chat go through the node link to the server, which calls the model with its own key (keys never leave the server unless you opt in) and prices the call with its own table; the cost is shown in the desktop chat and counted per PC online. Stop cancels the call on the server; offline gives a clear error; keep-alives keep long thinking alive.
+- **One chat, one side at a time**: a run asks the online panel for the chat's run lock; a chat running online cannot start on the PC and the other way round ("this chat is running in sark desktop on the PC …"). A PC that drops releases its locks. Before running, the PC takes in what the server added to the chat.
+- Device protocol: requests from a node to the server (`req` / `chunk` / `res` the other way, `cancel` event from the device), server-side allow-list per capability (`sync`: `sync.pull`, `sync.push`, `sync.status`, `chat.lock`; `online_models`: `llm.models`, `llm.stream`), at most 16 at once per device.
+
+### Phases 1–2 (were v0.4.0-pre)
+- **sark on Windows** (`sark-windows-amd64.exe`, pure Go, no cgo). Double-click runs **`sark desktop`**: the panel on `127.0.0.1` only, the browser opens signed in through a link with a per-PC desktop key (`/desktop/open?k=…`, loopback only; no password to type), and a **tray icon** (Open panel / Online server status / Quit; `fyne.io/systray`, Windows only). Config, key and data in `%APPDATA%\sark`, log in `%APPDATA%\sark\sark.log`. A second start just opens the running panel; a busy port is replaced by a free one. The exe is a GUI program; run from cmd/PowerShell with a command it prints to that console. `sark desktop` also works on Linux/macOS (no tray).
+- **Detect LM Studio** (Settings > Providers, desktop only): finds LM Studio's server at `http://localhost:1234/v1`, lists its models and fills the form (OpenAI-compatible, no key).
+- **Node mode** (sark desktop > Settings > **Online server**): pair this PC with an online panel (its address + a code from **Pair a PC** in the online panel's *Settings > Browser & PCs*). The PC connects out over the existing device relay as `kind: "node"`; works behind a phone hotspot / VPN. Token stored encrypted on the PC, hashed on the server, revocable there.
+  - **Local models online**: new provider type **PC node (LM Studio)** (`pc_node`, base URL `device:<id>`): model list and streamed chat completions go through the PC to its local OpenAI-compatible server. Cancel (Stop) reaches LM Studio; an offline PC gives a clear error. The PC forwards only `GET /models` and `POST /chat/completions|completions|embeddings` to a loopback URL, without API keys.
+  - **Shared folders**: the user lists folders on the PC (read-only by default, or read-write). The online agent gets `pc_list`, `pc_read`, `pc_write`, `pc_search` while the PC is online, plus `pc_run` if the PC allows commands (off by default; "ask" uses the online chat's approval card per command; "allow" runs without asking). Every path is checked on the PC: cleaned, symlinks resolved, must stay inside a shared folder (case-insensitive on Windows); `..`, links out, `\\?\` paths and NTFS streams refused. Limits: read 2 MB/call, write 8 MB, list 2000, search 200 hits / 20 000 files, command output 256 KB, timeout ≤ 600 s.
+- Device protocol: `chunk` messages (streamed answers, in order, with back-pressure) and the server→device `cancel` event; node methods `node.info`, `http.request`, `files.*`, `shell.run` (docs/device-protocol.md).
+- Online panel: *Settings > Browser & PCs* shows paired PCs (folders, models, run mode) next to Chrome devices; **Pair a PC** shows the desktop steps.
+- docs/windows-app-fa.md (Persian guide: install, LM Studio with Context Length ≥ 32k, pairing, folders).
+
+### Changed
+- Agent shell, background jobs and the headless browser start/kill process groups through `internal/procx` (setpgid/kill on Unix, new process group + `taskkill /T` on Windows). On Windows the shell tool uses `cmd.exe /C` with the user's environment; there is no sandbox there, so every shell command asks first. Allowed-directory checks are case-insensitive on Windows. The system prompt names the host OS.
+- Session cookie is `SameSite=Lax` in desktop mode only (the tray link must keep it across its redirect); servers keep `Strict`.
+
+### Tests
+- `internal/store`: upgrade of a pre-0.4.0 database (uuids, first-sync queue, reopen is a no-op, upsert paths, idempotent apply).
+- `internal/syncer`: online panel + PC in process over the real relay: initial sync (chats, messages, project without folder, settings without approval mode, model table, no Telegram token), edits on both sides without ping-pong, last-writer-wins both ways, tombstones both ways, resume after a disconnect (only new items move; 450 messages in batches), keys not synced by default / synced with the opt-in, pc_node ↔ LM Studio mapping, online model list and streaming with the server's key and cost, cancel reaching the model, offline error, run lock both ways and released on disconnect, allow-list.
+- Two real processes on Linux (`sark serve` + `sark desktop`, separate data dirs, mock model): pairing, automatic first sync, a web chat continued on the desktop with the online model, back online after sync, PC shown with last sync and cost.
+- `internal/node`: path allow-list (escape by `..`, symlinks in and out, read-only folders, prefix tricks, Windows-only forms), folder methods and limits, model URL rules; in-process server + node over the real relay with a fake LM Studio: pairing, hashed token, 4 MB model list, streaming chat (first delta before the end), cancel reaching LM Studio, forbidden model calls, 3 MB request, folders, run modes (off / ask / allow-after-approval / outside folder), models switched off, offline errors, revoke.
+- `internal/agent`: pc_* tools appear only while a node is online, read through the relay, refuse paths outside, pc_run asks in "ask" mode.
+
+## v0.3.7 — 2026-12-18
+
+### Changed
+- **Web panel on phones** (≤640 px): nothing is wider than the screen any more, in any run state.
+  - **Composer**: the message box takes its own row; under it one row of round icon buttons: attach, **⋯**, Stop (while running) and Send (Queue while running). **Interrupt step, Pause and Resume** move into the ⋯ menu (a dot on ⋯ when Resume is waiting). Buttons have `aria-label`s; Escape or a tap outside closes the menu. The box grows with its text up to a third of the visible screen. Safe-area insets (notch / home bar) respected. Desktop keeps the text buttons.
+  - **Chat header**: the title gets the room; Delete moves behind ⋯ (with model, project, cost and cap); the "running" badge hides while the Writing chip shows.
+  - **Messages**: long URLs, words and inline code wrap; code blocks scroll sideways inside themselves.
+  - **Chat list**: a ☰ button on the start screen too; a tap outside the open list closes it.
+  - **Settings**: tabs scroll sideways inside their own bar; long buttons (e.g. "Download the Chrome extension") wrap; the model table keeps scrolling inside its box.
+  - RTL: "Behind the scenes" no longer sticks 12 px past the screen edge on phones and tablets.
+- The sandbox warning bar no longer pushes the composer below the screen (all sizes); on phones it is one line, tap to read it all.
+- Desktop: the composer's bottom padding is back (a safe-area rule had set it to 0).
+
+### Tests
+- `work/e2e/mobile.py` (build workspace, not in the repo): Playwright Chromium at 360 / 390 / 768 / 1366 px, LTR and RTL, against a local `sark serve` and a stub model; checks login, start screen, chat list, chat with long content and tool cards, Behind the scenes, approval card, composer idle / running / ⋯ menu / queued / tall text / stopped, every Settings tab incl. the model table, project view: `scrollWidth <= width`, no element past the screen edge, no non-code container scrolling sideways.
+
 ## v0.3.6 — 2026-12-17
 
 ### Added

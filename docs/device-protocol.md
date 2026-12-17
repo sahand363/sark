@@ -1,15 +1,19 @@
 # sark device protocol (v1)
 
-How the user's own computers talk to the sark panel. Today the only device is
-the **sark Chrome extension** (`kind: "chrome"`, capability `browser`). The
-protocol is generic so a later folder helper (`kind: "node"`, working name
-*sark-node*) can register the same way with other capabilities. That helper
-is **not built yet**; its section below is a reservation, not an
-implementation.
+How the user's own computers talk to the sark panel. Two kinds of device
+use it:
+
+- the **sark Chrome extension** (`kind: "chrome"`, capability `browser`);
+- **sark desktop in node mode** (`kind: "node"`, since 0.4.0): the same sark
+  binary running on the user's PC (the Windows app), offering its local
+  model server (`models`), shared folders (`files`) and, if allowed,
+  commands (`shell`). See *Kind `node`* below.
 
 Code: `internal/devices` (relay, pairing), `internal/store/devices.go`
 (table), `internal/browser/remote.go` (browser methods, server side),
-`extension/background.js` (browser methods, device side).
+`extension/background.js` (browser methods, device side), `internal/node`
+(node: PC side `client.go`, `files.go`, `pathguard.go`; server side
+`server.go`), `internal/agent/pctools.go` (pc_* tools).
 
 ## Transport
 
@@ -42,10 +46,11 @@ or SSH tunnel.
 
 | field | used by | meaning |
 |---|---|---|
-| `type` | all | `hello`, `pair`, `paired`, `welcome`, `req`, `res`, `event`, `ping`, `pong`, `bye` |
+| `type` | all | `hello`, `pair`, `paired`, `welcome`, `req`, `res`, `chunk`, `event`, `ping`, `pong`, `bye` |
 | `id` | req/res | request id, unique per connection and direction; the server uses `s1`, `s2`, … |
 | `method`, `params` | req | what to do, and its arguments (object) |
 | `result` | res | success value (any JSON) |
+| `data` | chunk | one part of a streamed answer (since 0.4.0, see *Streamed answers*) |
 | `error` | res, bye | `{ "code": "...", "message": "..." }` |
 | `event`, `data` | event | name and payload; events are never answered |
 | `token`, `code`, `kind`, `name`, `version`, `capabilities`, `state` | hello/pair | device identity |
@@ -139,6 +144,26 @@ the server takes it while the call still waits (up to 15 s after the old
 socket was replaced) and drops it otherwise. Extension 0.3.4 keeps unsent
 answers for 30 s and resends them after `welcome`.
 
+## Streamed answers (`chunk`, since 0.4.0)
+
+Some methods answer with a stream: the device sends any number of
+
+```json
+{ "type": "chunk", "id": "s12", "data": { ... } }
+```
+
+with the request's `id`, in order, and then the usual `res` (empty result or
+an error). The server keeps chunks in order and never drops one: while the
+consumer is slow it stops reading that device's socket (back-pressure). A
+streamed call has no default deadline; the caller's context decides, and a
+dropped socket fails it at once (`dropped`).
+
+To stop a running call the server sends the event `cancel`
+(`{ "id": "s12" }`). The device aborts the work (closes the HTTP request,
+kills the command) and may still send a `res` (`stopped`), which the server
+ignores. Devices that do not know `cancel` ignore it (unknown events are
+ignored).
+
 ## Events
 
 Device → server:
@@ -153,7 +178,8 @@ Device → server:
 | `tab.shared` | `{ "tab": "123", "url": "...", "title": "..." }` | the user moved their current tab into the sark group |
 | `dialog` | `{ "tab": "123", "type": "alert", "message": "...", "accepted": true }` | a JavaScript dialog was answered (alerts accepted, confirm/prompt refused) |
 
-Server → device: `config` (see welcome).
+Server → device: `config` (see welcome), `cancel` (`{ "id" }`, stop a
+running call; nodes only).
 
 ## Capability `browser` (kind `chrome`)
 
@@ -239,18 +265,110 @@ restarts. Every attached tab shows Chrome's own "started debugging this
 browser" bar (unless Chrome is started with `--disable-infobars`) and the
 extension badge shows **ON**.
 
-## Reserved: kind `node` (future folder helper)
+## Kind `node` (sark desktop)
 
-Not implemented. The intent, so the relay does not need to change:
+`sark desktop` (default when sark.exe is double-clicked on Windows) is the
+whole panel on the user's PC, bound to 127.0.0.1, plus a client that
+connects **out** to an online panel: the online server never needs to reach
+the PC (phone hotspot, VPN, NAT are fine). The user enters the online
+panel's address and a pairing code in *Settings → Online server* of the
+desktop panel; the online panel makes the code with **Pair a PC** in
+*Settings → Browser & PCs* (same code rules as above; one code pairs either
+kind). The node sends `pair` / `hello` with `kind: "node"`; the token is
+kept encrypted in the desktop's database (only its SHA-256 on the server),
+and **Revoke** in the online panel ends it at once (`bye` `revoked`, the
+node forgets the token).
 
-- Same socket, same pairing and token rules; `kind: "node"`.
-- Capabilities such as `files` (list/read/write inside folders the user
-  picked on that PC) and maybe `shell` — each one opt-in on the device, with
-  its own allow-list enforced on the device, like the extension does.
-- Methods namespaced by capability (`files.list`, `files.read`, …), same
-  `req`/`res`/`event` frames and error codes.
-- The server currently answers any `req` from a device with
-  `unsupported`; devices only answer requests.
+`hello.state` and the `state` event carry what the PC offers; the server
+shows it and decides from it which tools to give the agent:
+
+```json
+{ "enabled": true, "os": "windows", "models": true,
+  "folders": [ { "path": "C:\\Users\\me\\Docs", "write": false } ], "run": "ask" }
+```
+
+Capabilities: `files` (always), `models` (when *Offer my local models* is
+on), `shell` (when running commands is not `off`). Everything below is
+checked **on the PC**, whatever the server asks.
+
+### Methods
+
+| method | params | result |
+|---|---|---|
+| `node.info` | `{}` | the state object above |
+| `http.request` | `{ method, path, headers?, body? }` | streamed: first chunk `{ "status": 200, "headers": { "Content-Type": "…" } }`, then `{ "b": "<base64 body part>" }` chunks (≤ 32 KB each), then `res` `{}` |
+| `files.list` | `{ path }` | `{ path, entries: [ { name, dir, size, mtime } ], truncated? }` (≤ 2000 entries) |
+| `files.read` | `{ path, offset?, limit? }` | `{ path, content, size, truncated?, binary? }` (≤ 2 MB per call; binary files return no content) |
+| `files.write` | `{ path, content, append? }` | `{ path, bytes }` (≤ 8 MB; read-write folders only; creates parent folders) |
+| `files.search` | `{ path, pattern?, regex?, glob? }` | `{ hits: [ { path, line?, text? } ], truncated? }` (≤ 200 hits, ≤ 20 000 files, files ≤ 2 MB, skips `.git`, `node_modules`, symlinks) |
+| `shell.run` | `{ path, command, shell?: "cmd"\|"powershell", timeout_sec?, approved? }` | `{ output, exit_code, timed_out? }` (output ≤ 256 KB, timeout ≤ 600 s) |
+
+**`http.request`** goes only to the model server the user configured, which
+must be on the PC's loopback (`localhost`, `127.0.0.1`, `::1`; default LM
+Studio `http://localhost:1234/v1`), and only `GET /models`,
+`POST /chat/completions`, `POST /completions`, `POST /embeddings` (path
+relative to that URL). Only `Content-Type` and `Accept` are forwarded (no
+API key leaves the server). When models are switched off the answer is
+`disabled`; when the local server is down, `failed` with a hint to start
+LM Studio's server. The server side is an `http.RoundTripper`
+(`node.Transport`), so the normal OpenAI-compatible client streams through
+it unchanged: provider kind **`pc_node`**, base URL `device:<id>`.
+
+**Paths.** Absolute PC paths, or relative ones that start with a shared
+folder's name (`Docs/notes/a.txt`; else the first folder). The PC cleans the
+path, resolves symlinks on its existing part and then requires it to be a
+shared folder or inside one (case-insensitive on Windows). Refused: `..`
+escapes, links leading out, `\\?\` and `\\.\` paths, NTFS alternate streams
+(`a.txt:x`), NUL bytes; writes to read-only folders. Refusals are `denied`.
+
+**`shell.run`** runs in a read-write shared folder with `cmd.exe /C` (or
+PowerShell) on Windows, `/bin/sh -c` elsewhere, in its own process group
+(killed as a tree on timeout or `cancel`). The PC's *Running commands*
+setting decides: `off` (default) → `disabled`; `ask` → only with
+`approved: true`, which the server sets after the user approved that call in
+the online chat (the normal approval card; *Approve all* counts); `allow` →
+runs. Commands are **not sandboxed** on the PC.
+
+### Agent tools (server side)
+
+While at least one node is online the agent gets `pc_list`, `pc_read`,
+`pc_write`, `pc_search` and — if a node allows commands — `pc_run`, each
+with an optional `pc` (name or id) argument, and a system-prompt section
+listing the online PCs and their folders. `pc_write` asks first only in
+*approve all* mode; `pc_run` asks unless that PC allows commands without
+asking. A node that is offline gives a plain error ("… is offline: start sark
+on that PC …"), also for `pc_node` providers.
+
+### Requests from a node to the server (since 0.4.0)
+
+A node may send `req` to the server; the server answers with `res` (and
+`chunk`s first for streamed methods), using the node's `id` (`d1`, `d2`, …).
+The node cancels with the event `cancel` `{ "id" }`. Only the methods below
+are taken, only from `kind: "node"`, and only when the node announced the
+method's capability in `hello`; anything else is `unsupported` / `denied`.
+At most 16 requests per device at once. Requests end when the socket drops.
+
+| method | capability | params | result |
+|---|---|---|---|
+| `sync.pull` | `sync` | `{ kind, after, limit?, with_keys? }` | `{ items: [SyncItem], next, remaining }` |
+| `sync.push` | `sync` | `{ kind, items: [SyncItem] }` | `{ applied }` |
+| `sync.status` | `sync` | `{}` | `{ max_seq, device_id }` |
+| `chat.lock` | `sync` | `{ chat_uuid, lock: bool }` | `{ ok }`, or error `busy` when the chat runs online or on another PC |
+| `llm.models` | `online_models` | `{ provider_uuid }` | `[ModelInfo]` of that server provider |
+| `llm.stream` | `online_models` | `{ provider_uuid, request }` | chunks `{ "t": "text" }` / `{ "k": 1 }` (keep-alive, every 10 s), then `{ message, usage, stop_reason, cost_usd, priced }` |
+
+`SyncItem` is `{ seq, kind, key, deleted?, data? }`; kinds in apply order:
+`provider`, `model` (key `provider-uuid|model`), `project`, `chat`, `msg`,
+`settings` (key `app`). The server tags what a PC pushed with
+`dev:<id>` and never sends it back to that PC. `llm.stream` uses the
+server's key and price table; the PC never sees the key. A `pc_node`
+provider pointing at the asking PC is refused (the PC uses its local one).
+
+Sync rules (internal/store/sync.go, internal/syncer): chats and projects
+last-writer-wins by `updated_at` (ms; clocks of both sides should be
+right), messages append-only, totals take the larger value, deletes are
+tombstones. Providers are sent without `api_key` unless the PC's *Also sync
+API keys* is on; the server keeps a PC's provider only with its key.
 
 ## Versioning
 

@@ -549,15 +549,51 @@ async function answer(callId, ok) {
 function setRunning(on) {
   S.running = on;
   show($("#btnSend"), true); // messages sent while running are queued and read before the next step
-  $("#btnSend").textContent = on ? "Queue" : "Send";
-  $("#btnSend").title = on ? "The agent reads this before its next step" : "";
+  const send = $("#btnSend");
+  $(".cl", send).textContent = on ? "Queue" : "Send";
+  send.title = on ? "Queue: the agent reads this before its next step" : "Send";
+  send.setAttribute("aria-label", on ? "Queue message" : "Send");
+  send.classList.toggle("queue", on);
   show($("#btnInterrupt"), on);
   show($("#btnStop"), on);
   show($("#btnPause"), on);
   const st = S.chat && S.chat.state;
   show($("#btnResume"), !on && ["paused", "capped", "stopped", "error"].includes(st));
   $("#chatProvider").disabled = on; $("#chatModel").disabled = on;
+  composerMore();
 }
+// Phones: Interrupt / Pause / Resume live in the composer's ⋯ menu so the bar
+// never gets wider than the screen; Send (Queue) and Stop stay visible.
+const PHONE = matchMedia("(max-width: 640px)");
+const SECONDARY = ["#btnInterrupt", "#btnPause", "#btnResume"];
+function composerMore() {
+  const any = SECONDARY.some(sel => !$(sel).classList.contains("hidden"));
+  show($("#btnComposerMore"), any && PHONE.matches);
+  $("#btnComposerMore").classList.toggle("dot", !$("#btnResume").classList.contains("hidden"));
+  if (!any || !PHONE.matches) closeComposerMenu();
+  else if (!$("#composerMenu").classList.contains("hidden")) fillComposerMenu();
+}
+function fillComposerMenu() {
+  const m = $("#composerMenu");
+  m.replaceChildren(...SECONDARY.map(sel => $(sel)).filter(b => !b.classList.contains("hidden")).map(b =>
+    h("button", { type: "button", role: "menuitem", class: b.classList.contains("danger") ? "danger" : "", title: b.title,
+      onclick: () => { closeComposerMenu(); b.click(); } },
+      h("span", { class: "ci", "aria-hidden": "true", text: $(".ci", b).textContent }), h("span", { text: $(".cl", b).textContent }))));
+}
+function closeComposerMenu() {
+  show($("#composerMenu"), false);
+  $("#btnComposerMore").setAttribute("aria-expanded", "false");
+}
+$("#btnComposerMore").addEventListener("click", e => {
+  e.stopPropagation();
+  if (!$("#composerMenu").classList.contains("hidden")) return closeComposerMenu();
+  fillComposerMenu(); show($("#composerMenu"), true);
+  $("#btnComposerMore").setAttribute("aria-expanded", "true");
+  const first = $("#composerMenu button"); if (first) first.focus();
+});
+document.addEventListener("click", e => { if (!e.target.closest("#composerMenu, #btnComposerMore")) closeComposerMenu(); });
+document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("#composerMenu").classList.contains("hidden")) { closeComposerMenu(); $("#btnComposerMore").focus(); } });
+PHONE.addEventListener("change", composerMore);
 function updateBanner() {
   const b = $("#banner"), c = S.chat;
   if (!c) return show(b, false);
@@ -712,7 +748,12 @@ $$("[data-toggle-trace]").forEach(b => b.addEventListener("click", () => {
   show($("#trace"), on); localStorage.setItem("trace", on ? "1" : "0");
   if (on) resetTrace();
 }));
-$$("[data-toggle-sidebar]").forEach(b => b.addEventListener("click", () => $("#sidebar").classList.toggle("open")));
+$$("[data-toggle-sidebar]").forEach(b => b.addEventListener("click", e => { e.stopPropagation(); $("#sidebar").classList.toggle("open"); }));
+// narrow screens: a tap outside the open chat list closes it
+document.addEventListener("click", e => {
+  const sb = $("#sidebar");
+  if (sb.classList.contains("open") && !e.target.closest("#sidebar, [data-toggle-sidebar], #settings")) sb.classList.remove("open");
+});
 $("#btnTraceRefresh").addEventListener("click", resetTrace);
 function resetTrace() {
   S.traceAfter = 0;
@@ -783,6 +824,7 @@ async function openSettings() {
     ? "Sandbox: bubblewrap is active — shell commands can only write inside allowed directories."
     : "Sandbox: bubblewrap not available — " + (S.me && S.me.sandbox_warning || "") + " Install the 'bubblewrap' package (on Ubuntu 24.04 also allow unprivileged user namespaces for bwrap) to restore isolation.";
   renderProviders(); renderServers(); renderPricing(); renderHostInfo(); renderGitHub(); renderMemories(); renderBrowser(); renderTelegram(); renderPersona(); renderExitProxy(); renderBrowserTab();
+  if (S.me && S.me.desktop) renderNode();
 }
 async function renderHostInfo() {
   const box = $("#hostInfo");
@@ -1096,8 +1138,39 @@ function editProvider(p) {
 }
 function updateBasePlaceholder() {
   const f = $("#providerForm");
-  f.base_url.placeholder = { anthropic: "https://api.anthropic.com (default)", openai: "https://api.openai.com/v1 (default)", gemini: "https://generativelanguage.googleapis.com/v1beta/openai (default)", openai_compat: "https://openrouter.ai/api/v1" }[f.kind.value];
+  f.base_url.placeholder = { anthropic: "https://api.anthropic.com (default)", openai: "https://api.openai.com/v1 (default)", gemini: "https://generativelanguage.googleapis.com/v1beta/openai (default)", openai_compat: "https://openrouter.ai/api/v1", pc_node: "device:<id>" }[f.kind.value];
+  const pcNode = f.kind.value === "pc_node";
+  show($("#providerBaseLabel"), !pcNode); show($("#providerKeyLabel"), !pcNode);
+  show($("#providerNodeLabel"), pcNode); show($("#providerNodeHint"), pcNode);
+  if (pcNode) fillNodePick();
 }
+// PC node providers: pick one of the paired sark desktop PCs.
+async function fillNodePick() {
+  const f = $("#providerForm"), sel = $("#providerNodePick");
+  let devs = [];
+  try { devs = (await api("GET", "/api/devices")).devices.filter(d => d.kind === "node"); } catch (e) { /* shown below */ }
+  sel.replaceChildren(...(devs.length ? devs.map(d => h("option", { value: "device:" + d.id, text: d.name + (d.online ? " (online)" : " (offline)") }))
+    : [h("option", { value: "", text: "— no PC paired: Settings → Browser & PCs → Pair a PC —" })]));
+  if (f.base_url.value.startsWith("device:")) sel.value = f.base_url.value;
+  if (sel.selectedIndex < 0 && sel.options.length) sel.selectedIndex = 0;
+  f.base_url.value = sel.value;
+  if (!f.name.value && devs.length) f.name.value = "LM Studio on " + (devs.find(d => "device:" + d.id === sel.value) || devs[0]).name;
+}
+$("#providerNodePick").addEventListener("change", e => { $("#providerForm").base_url.value = e.target.value; });
+// Desktop: find LM Studio's local server and fill the form with it.
+$("#btnDetectLMS").addEventListener("click", async () => {
+  const f = $("#providerForm"), msg = $("#providerMsg");
+  msg.textContent = "Looking for LM Studio on http://localhost:1234 …";
+  try {
+    const r = await api("POST", "/api/providers/preview-models", { kind: "openai_compat", base_url: "http://localhost:1234/v1", api_key: "" });
+    if (!r.ok) { msg.textContent = "✗ LM Studio not found: open LM Studio → Developer → Start server (port 1234). " + r.error; return; }
+    f.id.value = ""; f.kind.value = "openai_compat"; f.base_url.value = "http://localhost:1234/v1"; f.api_key.value = "";
+    if (!f.name.value) f.name.value = "LM Studio";
+    updateBasePlaceholder();
+    fillModelSelect(f.default_model, r.models, r.models[0] || "");
+    msg.textContent = `✓ LM Studio: ${r.models.length} models (${r.models.slice(0, 5).join(", ")}${r.models.length > 5 ? "…" : ""}). Pick one and Save. Set Context Length ≥ 32k in LM Studio.`;
+  } catch (err) { msg.textContent = "✗ " + err.message; }
+});
 $("#providerForm").default_model.addEventListener("change", e => pickedModel(e.target));
 $("#providerFetchModels").addEventListener("click", async () => {
   const f = $("#providerForm"), msg = $("#providerMsg");
@@ -1235,8 +1308,10 @@ async function boot() {
   show($("#login"), false); show($("#app"), true);
   $("#versionLine").textContent = `${S.me.name} ${S.me.version} · ${S.me.user}`;
   if (S.me.sandbox_warning && !$("#sandboxBanner")) document.body.prepend(h("div", { id: "sandboxBanner", role: "alert", dir: "ltr",
-    style: "background:#b42318;color:#fff;padding:6px 12px;font-size:13px;text-align:center", text: "⚠ " + S.me.sandbox_warning }));
+    style: "background:#b42318;color:#fff;padding:6px 12px;font-size:13px;text-align:center", text: "⚠ " + S.me.sandbox_warning,
+    title: "Tap to show it all", onclick: e => e.currentTarget.classList.toggle("open") }));
   if (localStorage.getItem("trace") === "1" && innerWidth > 900) show($("#trace"), true);
+  show($("#tabBtnNode"), !!S.me.desktop); show($("#btnDetectLMS"), !!S.me.desktop);
   await loadAll();
   editProvider(null); editServer(null);
   if (S.chats.length) openChat(S.chats[0].id); else setView("empty");
@@ -1255,7 +1330,9 @@ async function boot() {
 // Composer grows with its text (up to 40% of the screen).
 (() => {
   const ta = $("#input");
-  const fit = () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, innerHeight * 0.4) + "px"; };
+  // phones: at most a third of the visible area (the keyboard takes the rest)
+  const maxH = () => PHONE.matches ? Math.max(88, (window.visualViewport ? visualViewport.height : innerHeight) * 0.33) : innerHeight * 0.4;
+  const fit = () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight + 2, maxH()) + "px"; };
   ta.addEventListener("input", fit);
   new MutationObserver(fit).observe(ta, { attributes: true, attributeFilter: ["value"] });
   $("#composer").addEventListener("submit", () => setTimeout(fit, 0));
@@ -1788,7 +1865,7 @@ async function refreshBrowserChip() {
   let b;
   try { b = await api("GET", `/api/chats/${id}/browser`); } catch { return show(chip, false); }
   if (!S.chat || S.chat.id !== id) return;
-  const devs = b.devices || [];
+  const devs = (b.devices || []).filter(d => d.kind !== "node");
   if (!b.server_available && !devs.length) return show(chip, false);
   const sel = $("#chatBrowser");
   const opts = [];
@@ -1822,6 +1899,7 @@ async function renderDevices() {
   if (!r.devices.length) list.replaceChildren(h("p", { class: "muted small", text: "No PC paired yet." }));
   else list.replaceChildren(...r.devices.map(d => {
     const st = deviceState(d);
+    if (d.kind === "node") return nodeDeviceRow(d, st);
     const ask = h("input", { type: "checkbox" }); ask.checked = d.ask_first;
     ask.addEventListener("change", async () => { try { await api("PUT", "/api/devices/" + d.id, { ask_first: ask.checked }); } catch (e) { $("#devMsg").textContent = "✗ " + e.message; } });
     return h("div", { class: "dev-row" },
@@ -1841,8 +1919,31 @@ async function renderDevices() {
   }));
   return r;
 }
+function nodeDeviceRow(d, st) {
+  let s = {};
+  try { s = d.state ? (typeof d.state === "string" ? JSON.parse(d.state) : d.state) : {}; } catch (e) { s = {}; }
+  const folders = (s.folders || []).map(f => f.path + (f.write ? " (rw)" : " (ro)")).join(", ");
+  const sy = d.sync || {};
+  const bits = [d.online ? (s.models ? "models on" : "models off") : "", folders ? "folders: " + folders : (d.online ? "no folders shared" : ""), s.run && s.run !== "off" ? "pc_run: " + s.run : "",
+    sy.at ? "last sync " + new Date(sy.at * 1000).toLocaleString() : "never synced",
+    sy.model_calls ? `online models from the PC: ${sy.model_calls} calls, $${(sy.model_cost || 0).toFixed(4)}` : ""].filter(Boolean);
+  return h("div", { class: "dev-row" },
+    h("span", { class: "bdot " + st.cls, title: st.text }),
+    h("span", { class: "dev-name", dir: "auto", text: d.name }),
+    h("span", { class: "muted small", dir: "auto", text: "sark desktop" + (d.version ? " · " + d.version : "") + " · " + st.text + (bits.length ? " · " + bits.join(" · ") : "") }),
+    h("span", { class: "spacer" }),
+    h("button", { type: "button", class: "ghost", onclick: async () => {
+      const n = prompt("Name for this PC", d.name); if (!n) return;
+      try { await api("PUT", "/api/devices/" + d.id, { name: n }); renderBrowserTab(); } catch (e) { $("#devMsg").textContent = "✗ " + e.message; }
+    } }, "Rename"),
+    h("button", { type: "button", class: "danger", onclick: async () => {
+      if (!confirm(`Revoke “${d.name}”? Its token stops working at once; its models and folders are no longer reachable.`)) return;
+      try { await api("DELETE", "/api/devices/" + d.id); renderBrowserTab(); } catch (e) { $("#devMsg").textContent = "✗ " + e.message; }
+    } }, "Revoke"));
+}
 function showPair(code, expires) {
   const box = $("#pairBox");
+  $$(".pairUrl").forEach(x => { x.textContent = location.origin; });
   if (!code) { show(box, false); clearInterval(pairPoll); pairPoll = null; return; }
   $("#pairCode").textContent = code.slice(0, 4) + "-" + code.slice(4);
   $("#pairPanelUrl").textContent = location.origin;
@@ -1864,7 +1965,7 @@ function showPair(code, expires) {
 }
 async function renderBrowserPrefs() {
   let r, devs = [];
-  try { r = await api("GET", "/api/browser/prefs"); devs = (await api("GET", "/api/devices")).devices; } catch (e) { $("#bpMsg").textContent = e.message; return; }
+  try { r = await api("GET", "/api/browser/prefs"); devs = (await api("GET", "/api/devices")).devices.filter(d => d.kind !== "node"); } catch (e) { $("#bpMsg").textContent = e.message; return; }
   S.defaultDeny = r.default_deny;
   const f = $("#bpForm"), p = r.prefs;
   f.default.replaceChildren(h("option", { value: "server", text: "Server (headless Chromium)" + (r.server_available ? "" : " — not installed") }),
@@ -1881,10 +1982,13 @@ async function renderBrowserTab() {
   if (r) { pairKnown = r.devices.length; showPair(r.pair_code, r.pair_expires); }
   renderBrowserPrefs();
 }
-$("#btnPairDevice").addEventListener("click", async () => {
+$("#btnPairNode").addEventListener("click", () => pairStart(true));
+$("#btnPairDevice").addEventListener("click", () => pairStart(false));
+async function pairStart(nodeSteps) {
+  show($("#pairStepsNode"), nodeSteps); show($("#pairStepsChrome"), !nodeSteps);
   try { const r = await api("POST", "/api/devices/pair-code"); const d = await renderDevices(); pairKnown = d ? d.devices.length : 0; showPair(r.code, r.expires); $("#devMsg").textContent = ""; }
   catch (e) { $("#devMsg").textContent = "✗ " + e.message; }
-});
+}
 $("#btnPairCancel").addEventListener("click", async () => { await api("DELETE", "/api/devices/pair-code"); showPair(""); });
 $("#bpForm").addEventListener("submit", async e => {
   e.preventDefault();
@@ -1898,3 +2002,100 @@ $("#bpForm").addEventListener("submit", async e => {
   } catch (err) { msg.textContent = "✗ " + err.message; }
 });
 $("#btnBpResetDeny").addEventListener("click", () => { if (S.defaultDeny) $("#bpForm").deny.value = S.defaultDeny.join("\n"); });
+
+// ---------- desktop: Online server (node mode) ----------
+let nodeCfg = null, nodePoll = null;
+function nodeFoldersUI() {
+  const list = $("#nodeFolders");
+  if (!nodeCfg.folders.length) { list.replaceChildren(h("p", { class: "muted small", text: "No folders shared." })); return; }
+  list.replaceChildren(...nodeCfg.folders.map((f, i) => {
+    const w = h("input", { type: "checkbox" }); w.checked = !!f.write;
+    w.addEventListener("change", () => { f.write = w.checked; });
+    return h("div", { class: "dev-row" },
+      h("span", { class: "dev-name", dir: "ltr", text: f.path }),
+      h("span", { class: "spacer" }),
+      h("label", { class: "small" }, w, " can write"),
+      h("button", { type: "button", class: "danger", onclick: () => { nodeCfg.folders.splice(i, 1); nodeFoldersUI(); } }, "Remove"));
+  }));
+}
+function nodeStatusUI(st) {
+  const names = { online: "Connected", connecting: "Connecting…", error: "Not connected", revoked: "Pairing removed on the server — pair again", off: st.paired ? "Off" : "Not paired" };
+  $("#nodeState").textContent = (names[st.state] || st.state) + (st.state === "online" && st.name ? " as “" + st.name + "”" : "");
+  $("#nodeErr").textContent = st.error || "";
+  $("#nodeDot").className = "bdot " + (st.state === "online" ? "on" : "off");
+}
+async function renderNode() {
+  let r;
+  try { r = await api("GET", "/api/node"); } catch (e) { $("#nodeMsg").textContent = e.message; return; }
+  nodeCfg = r.config; nodeCfg.folders = nodeCfg.folders || [];
+  const f = $("#nodeForm");
+  f.server_url.value = nodeCfg.server_url || ""; f.name.value = nodeCfg.name || ""; f.insecure_tls.checked = !!nodeCfg.insecure_tls;
+  f.enabled.checked = !!nodeCfg.enabled; f.models.checked = !!nodeCfg.models; f.model_url.value = nodeCfg.model_url || "";
+  f.run.value = nodeCfg.run || "off";
+  nodeFoldersUI(); nodeStatusUI(r.status);
+  renderSync();
+  clearInterval(nodePoll);
+  nodePoll = setInterval(async () => {
+    if ($("#settings").classList.contains("hidden")) { clearInterval(nodePoll); return; }
+    try { nodeStatusUI((await api("GET", "/api/node")).status); syncStatusUI((await api("GET", "/api/sync")).status); } catch (e) { /* keep last */ }
+  }, 3000);
+}
+// ---------- desktop: sync with the online panel ----------
+const syncKindNames = { provider: "providers", model: "model table", project: "projects", chat: "chats", msg: "messages", settings: "settings" };
+function syncStatusUI(st) {
+  const names = { off: "Sync is off", offline: "Not connected — sync waits", idle: "Up to date", syncing: "Syncing…", error: "Sync failed" };
+  const pend = Object.entries(st.pending || {}).map(([k, n]) => n + " " + (syncKindNames[k] || k)).join(", ");
+  $("#syncState").textContent = (names[st.state] || st.state) + (st.progress ? " (" + st.progress + ")" : "");
+  $("#syncInfo").textContent = (st.last_sync ? "Last sync: " + new Date(st.last_sync * 1000).toLocaleString() : "Not synced yet") +
+    (pend ? " · waiting to send: " + pend : "") + (st.state !== "idle" || !st.first_done ? (st.first_done ? "" : " · first full sync not finished") : "");
+  $("#syncErr").textContent = st.error || "";
+}
+async function renderSync() {
+  let r;
+  try { r = await api("GET", "/api/sync"); } catch (e) { $("#syncErr").textContent = e.message; return; }
+  const f = $("#syncForm");
+  for (const k of ["enabled", "chats", "settings", "providers", "keys"]) f[k].checked = !!r.prefs[k];
+  syncStatusUI(r.status);
+}
+$("#syncForm").addEventListener("change", async e => {
+  const f = $("#syncForm");
+  if (e.target.name === "keys" && f.keys.checked && !confirm("Also sync API keys? Keys of providers on both sides are copied to the other side (sent over the encrypted link, stored encrypted there).")) { f.keys.checked = false; return; }
+  const p = {}; for (const k of ["enabled", "chats", "settings", "providers", "keys"]) p[k] = f[k].checked;
+  try { syncStatusUI((await api("PUT", "/api/sync", p)).status); } catch (err) { $("#syncErr").textContent = "✗ " + err.message; }
+});
+$("#btnSyncNow").addEventListener("click", async () => {
+  $("#syncState").textContent = "Syncing…";
+  try { const r = await api("POST", "/api/sync/now"); syncStatusUI(r.status); if (r.error) $("#syncErr").textContent = "✗ " + r.error; } catch (err) { $("#syncErr").textContent = "✗ " + err.message; }
+});
+function nodeFormConfig() {
+  const f = $("#nodeForm");
+  return { ...nodeCfg, server_url: f.server_url.value.trim(), name: f.name.value.trim(), insecure_tls: f.insecure_tls.checked, enabled: f.enabled.checked,
+    models: f.models.checked, model_url: f.model_url.value.trim(), run: f.run.value, folders: nodeCfg.folders };
+}
+$("#btnNodeFolderAdd").addEventListener("click", () => {
+  const inp = $("#nodeFolderAdd"); let p = inp.value.trim().replace(/^"(.*)"$/, "$1");
+  if (!p || !nodeCfg) return;
+  if (!nodeCfg.folders.some(x => x.path.toLowerCase() === p.toLowerCase())) nodeCfg.folders.push({ path: p, write: false });
+  inp.value = ""; nodeFoldersUI();
+  $("#nodeMsg").textContent = "Press Save to share it.";
+});
+$("#nodeForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  const msg = $("#nodeMsg");
+  if ($("#nodeForm").run.value === "allow" && nodeCfg.run !== "allow" && !confirm("Let the online agent run commands on this PC without asking? Commands are not sandboxed.")) return;
+  msg.textContent = "Saving…";
+  try { const r = await api("PUT", "/api/node", nodeFormConfig()); nodeCfg = r.config; nodeCfg.folders = nodeCfg.folders || []; nodeFoldersUI(); nodeStatusUI(r.status); msg.textContent = "Saved."; }
+  catch (err) { msg.textContent = "✗ " + err.message; }
+});
+$("#btnNodePair").addEventListener("click", async () => {
+  const f = $("#nodeForm"), msg = $("#nodeMsg");
+  msg.textContent = "Pairing…";
+  try {
+    const r = await api("POST", "/api/node/pair", { server_url: f.server_url.value.trim(), code: f.code.value.trim(), name: f.name.value.trim(), insecure_tls: f.insecure_tls.checked });
+    f.code.value = ""; nodeStatusUI(r.status); f.enabled.checked = true; msg.textContent = "Connecting… the status above turns to Connected when it worked.";
+  } catch (err) { msg.textContent = "✗ " + err.message; }
+});
+$("#btnNodeUnpair").addEventListener("click", async () => {
+  if (!confirm("Unpair this PC from the online server? Revoke it in the online panel too.")) return;
+  try { const r = await api("POST", "/api/node/unpair"); nodeStatusUI(r.status); $("#nodeForm").enabled.checked = false; } catch (err) { $("#nodeMsg").textContent = "✗ " + err.message; }
+});
