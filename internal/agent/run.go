@@ -43,6 +43,31 @@ type Run struct {
 	// stopping the run.
 	toolCancel  context.CancelFunc
 	interrupted bool
+
+	loaded map[string]bool // tool groups loaded on demand in this run
+}
+
+// addLoaded records tool groups loaded on demand in this run.
+func (r *Run) addLoaded(groups ...string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.loaded == nil {
+		r.loaded = map[string]bool{}
+	}
+	for _, g := range groups {
+		r.loaded[g] = true
+	}
+}
+
+// loadedGroups returns the tool groups loaded on demand in this run.
+func (r *Run) loadedGroups() map[string]bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := map[string]bool{}
+	for g := range r.loaded {
+		out[g] = true
+	}
+	return out
 }
 
 // queuedMsg is a user message waiting in a run's inbox.

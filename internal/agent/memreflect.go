@@ -13,11 +13,16 @@ import (
 	"github.com/sahand363/sark/internal/store"
 )
 
-const memSystem = `You maintain a short list of long-term notes about one user of a coding agent, so future chats know them without asking again.
-Read the new conversation and the existing notes. Return only JSON: {"add":["..."],"update":[{"id":1,"text":"..."}],"delete":[2]}
-Save durable things: who they are, their languages, stack and tools, servers and what runs on them, projects and their purpose, conventions, how they like answers (language, length, tone), recurring decisions and rules they set.
-Do not save: secrets, passwords, tokens, keys, IPs with credentials, one-off task details, temporary errors, things the agent did.
-Each note is one short sentence in the user's own language. Prefer updating an existing note over adding a near-duplicate; delete notes the conversation proves wrong. If nothing is worth keeping return {"add":[],"update":[],"delete":[]}.`
+const memSystem = `You keep a short list of long-term notes about one user of an assistant, so future chats know them without asking again.
+Read the new conversation and the existing notes. Return only JSON:
+{"add":[{"text":"...","quote":"..."}],"update":[{"id":1,"text":"...","quote":"..."}],"delete":[2]}
+Rules:
+- Only save facts the USER stated explicitly about themselves, their work, setup or lasting preferences (stack, servers, projects, conventions, how they like answers).
+- "quote" must copy the user's own words (from a USER line, exactly) that the note comes from. A note without such a quote is not allowed.
+- Never save: one-off requests or tasks ("translate this", "make it right-aligned"), formatting of a specific text, questions, things the AGENT did or said, guesses, secrets (passwords, tokens, keys), temporary errors.
+- Never invent or infer details the user did not say.
+- Each note is one short sentence in the user's language. Prefer updating a note over a near-duplicate; delete notes the user's words prove wrong.
+If nothing qualifies return {"add":[],"update":[],"delete":[]}.`
 
 const maxMemories = 80
 
@@ -33,6 +38,19 @@ func (a *Agent) reflectMemory(chatID int64) {
 	if err != nil || !e.settings.MemoryEnabled || e.settings.MemoryAuto == "off" {
 		return
 	}
+	mode := e.settings.MemoryAuto // "" = ask
+	pc, price, model := e.pc, e.price, e.chat.Model
+	if ref := e.settings.MemoryModel; ref.Model != "" {
+		if p, perr := a.st.GetProvider(ref.ProviderID); perr == nil {
+			if key, kerr := a.box.Decrypt(p.APIKeyEnc); kerr == nil {
+				pc = llm.ProviderConfig{Kind: p.Kind, BaseURL: p.BaseURL, APIKey: key}
+				model = ref.Model
+				pctx, pcancel := context.WithTimeout(context.Background(), 15*time.Second)
+				price, _, _ = a.PriceFor(pctx, p, e.settings.Pricing, model)
+				pcancel()
+			}
+		}
+	}
 	key := "memscan:" + strconv.FormatInt(chatID, 10)
 	last, _ := a.st.GetKV(key)
 	after, _ := strconv.ParseInt(last, 10, 64)
@@ -41,15 +59,17 @@ func (a *Agent) reflectMemory(chatID int64) {
 		return
 	}
 	var tr strings.Builder
+	var users []string
 	userChars := 0
 	for _, m := range rows {
 		switch m.Msg.Role {
 		case "user":
 			userChars += len(m.Msg.Content)
+			users = append(users, m.Msg.Content)
 			tr.WriteString("USER: " + clipStr(m.Msg.Content, 4000) + "\n")
 		case "assistant":
 			if strings.TrimSpace(m.Msg.Content) != "" {
-				tr.WriteString("AGENT: " + clipStr(m.Msg.Content, 600) + "\n")
+				tr.WriteString("AGENT: " + clipStr(m.Msg.Content, 300) + "\n")
 			}
 		}
 	}
@@ -61,39 +81,56 @@ func (a *Agent) reflectMemory(chatID int64) {
 	mems, _ := a.st.ListMemories()
 	var ex strings.Builder
 	for _, m := range mems {
-		fmt.Fprintf(&ex, "#%d %s\n", m.ID, m.Text)
+		if m.Status == "" {
+			fmt.Fprintf(&ex, "#%d %s\n", m.ID, m.Text)
+		}
 	}
 	if ex.Len() == 0 {
 		ex.WriteString("(none)\n")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	req := llm.Request{Model: e.chat.Model, System: memSystem, MaxTokens: 1500,
+	req := llm.Request{Model: model, System: memSystem, MaxTokens: 1500,
 		Messages: []llm.Message{{Role: "user", Content: "Existing notes:\n" + ex.String() + "\nNew conversation:\n" + tr.String()}}}
-	resp, err := llm.Stream(ctx, e.pc, req, nil)
+	resp, err := llm.Stream(ctx, pc, req, nil)
 	if err != nil {
 		log.Printf("memory reflect: %v", err)
 		return
 	}
-	cost := Cost(e.price, resp.Usage)
+	cost := Cost(price, resp.Usage)
 	if resp.CostUSD != nil {
 		cost = *resp.CostUSD
 	}
 	_ = a.st.AddChatCost(chatID, cost, e.chat.LastContextTokens, resp.Usage.InputTokens, resp.Usage.OutputTokens)
-	n := applyMemoryJSON(a.st, chatID, resp.Message.Content, len(mems))
+	n := applyMemoryJSON(a.st, chatID, resp.Message.Content, len(mems), users, mode != "auto")
 	_ = a.st.SetKV(key, newLast)
 	if n > 0 {
 		log.Printf("memory: %d change(s) from chat %d", n, chatID)
 	}
 }
 
+type memNote struct {
+	ID    int64  `json:"id"`
+	Text  string `json:"text"`
+	Quote string `json:"quote"`
+}
+
 type memOps struct {
-	Add    []string `json:"add"`
-	Update []struct {
-		ID   int64  `json:"id"`
-		Text string `json:"text"`
-	} `json:"update"`
-	Delete []int64 `json:"delete"`
+	Add    []memNote `json:"add"`
+	Update []memNote `json:"update"`
+	Delete []int64   `json:"delete"`
+}
+
+// UnmarshalJSON accepts plain strings in "add" (older format) too; such
+// notes have no quote and are dropped by applyMemoryJSON.
+func (n *memNote) UnmarshalJSON(b []byte) error {
+	var s string
+	if json.Unmarshal(b, &s) == nil {
+		n.Text = s
+		return nil
+	}
+	type plain memNote
+	return json.Unmarshal(b, (*plain)(n))
 }
 
 func parseMemOps(s string) (memOps, bool) {
@@ -111,7 +148,27 @@ type memStore interface {
 	ListMemories() ([]store.Memory, error)
 }
 
-func applyMemoryJSON(st memStore, chatID int64, out string, have int) int {
+func normSpace(s string) string { return strings.ToLower(strings.Join(strings.Fields(s), " ")) }
+
+// quoteFrom reports whether q is (a whitespace-normalized part of) one of
+// the user's messages.
+func quoteFrom(q string, users []string) bool {
+	q = normSpace(strings.Trim(strings.TrimSpace(q), `"'«»“”`))
+	if len([]rune(q)) < 4 {
+		return false
+	}
+	for _, u := range users {
+		if strings.Contains(normSpace(u), q) {
+			return true
+		}
+	}
+	return false
+}
+
+// applyMemoryJSON applies the reviewer's answer. Every added or rewritten
+// note must quote the user's own words; pending=true saves new notes for
+// approval in Settings > Memory and ignores rewrites and deletions.
+func applyMemoryJSON(st memStore, chatID int64, out string, have int, users []string, pending bool) int {
 	ops, ok := parseMemOps(out)
 	if !ok {
 		return 0
@@ -121,32 +178,49 @@ func applyMemoryJSON(st memStore, chatID int64, out string, have int) int {
 	for _, m := range cur {
 		known[m.ID] = true
 	}
-	n := 0
-	for _, id := range ops.Delete {
-		if known[id] && st.DeleteMemory(id) == nil {
-			n++
-			have--
-		}
+	status := ""
+	if pending {
+		status = "pending"
 	}
-	for _, u := range ops.Update {
-		t := strings.TrimSpace(u.Text)
-		if known[u.ID] && t != "" && !looksSecret(t) {
-			if st.SaveMemory(&store.Memory{ID: u.ID, Text: clipStr(t, 300), ChatID: chatID}) == nil {
+	n := 0
+	if !pending {
+		for _, id := range ops.Delete {
+			if known[id] && st.DeleteMemory(id) == nil {
 				n++
+				have--
+			}
+		}
+		for _, u := range ops.Update {
+			t := strings.TrimSpace(u.Text)
+			if known[u.ID] && t != "" && !looksSecret(t) && quoteFrom(u.Quote, users) {
+				if st.SaveMemory(&store.Memory{ID: u.ID, Text: clipStr(t, 300), ChatID: chatID, Source: clipStr(u.Quote, 300)}) == nil {
+					n++
+				}
 			}
 		}
 	}
-	for _, t := range ops.Add {
-		t = strings.TrimSpace(t)
-		if t == "" || looksSecret(t) || have >= maxMemories {
+	for _, a := range ops.Add {
+		t := strings.TrimSpace(a.Text)
+		if t == "" || looksSecret(t) || have >= maxMemories || !quoteFrom(a.Quote, users) {
 			continue
 		}
-		if st.SaveMemory(&store.Memory{Text: clipStr(t, 300), ChatID: chatID}) == nil {
+		if st.SaveMemory(&store.Memory{Text: clipStr(t, 300), ChatID: chatID, Source: clipStr(strings.TrimSpace(a.Quote), 300), Status: status}) == nil {
 			n++
 			have++
 		}
 	}
 	return n
+}
+
+// lastUserWords is the newest user message of a chat (the source of a note
+// the agent saves with memory_save).
+func (a *Agent) lastUserWords(chatID int64) string {
+	id := a.st.LastUserMessageID(chatID)
+	rows, err := a.st.Messages(chatID, id-1)
+	if err != nil || len(rows) == 0 {
+		return ""
+	}
+	return rows[0].Msg.Content
 }
 
 func looksSecret(t string) bool {
