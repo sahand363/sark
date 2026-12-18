@@ -13,7 +13,6 @@ const S = {
   streamEl: null,   // streaming assistant body
   streamText: "",
   toolEls: {},      // call_id -> details element
-  traceAfter: 0,
   running: false,
 };
 
@@ -131,6 +130,7 @@ async function loadAll() {
     api("GET", "/api/providers"), api("GET", "/api/projects"), api("GET", "/api/chats"),
     api("GET", "/api/servers"), api("GET", "/api/settings"),
   ]);
+  applyCostPref();
   renderNav();
 }
 
@@ -269,8 +269,11 @@ async function openChat(id) {
   closeStream();
   S.running = false; workingLine(false);
   S.sel = { type: "chat", id };
-  const data = await api("GET", "/api/chats/" + id);
+  const data = await api("GET", `/api/chats/${id}?page_size=${MSG_SIZE}`);
+  if (!S.sel || S.sel.type !== "chat" || S.sel.id !== id) return;
   S.chat = data.chat; S.priced = data.priced;
+  S.mp = data.msg_page || { page: 1, pages: 1, size: MSG_SIZE, total: data.messages.length };
+  if (!S.fxRate) { try { S.fxRate = (await usdToman()).rate || 0; } catch { S.fxRate = 0; } }
   setView("chat");
   renderNav();
   renderChatHead();
@@ -431,18 +434,88 @@ function markUndo(turns) {
 }
 async function refreshChatExtras() {
   if (!S.chat) return;
-  try { const d = await api("GET", "/api/chats/" + S.chat.id); markUndo(d.undo_turns); renderPlan(d.plan); } catch { /* ignore */ }
+  try { const d = await api("GET", `/api/chats/${S.chat.id}?page_size=1`); markUndo(d.undo_turns); renderPlan(d.plan); } catch { /* ignore */ }
 }
 
 // ---------- messages ----------
+// Long chats open on their last page of messages (MSG_SIZE each, page 1 =
+// oldest); scrolling to the top loads the page before. The pill at the top
+// says which page is on screen and jumps to the first or last one.
+const MSG_SIZE = 60;
 function renderMessages(msgs) {
   const box = $("#messages");
   box.replaceChildren();
   S.toolEls = {}; S.streamEl = null; S.streamText = "";
   rendered.clear();
+  S.mpLo = S.mp ? S.mp.page : 1; S.mpBusy = false;
+  if (S.mp && S.mp.pages > 1) box.append(msgPager());
   for (const m of msgs) { rendered.add(m.id); appendMessage(m); }
+  tagPage(box, S.mpLo);
   scrollDown(true);
+  renderMsgPager();
+  msgFill();
 }
+// With steps hidden a page can be too short to scroll: load older pages
+// until the chat scrolls (or the start is reached).
+async function msgFill() {
+  const box = $("#messages");
+  for (let i = 0; i < 20 && S.mpLo > 1 && box.scrollHeight <= box.clientHeight + 200; i++) if (!(await msgLoadOlder())) break;
+}
+function tagPage(box, n) { for (const el of box.children) if (!el.dataset.pg && !el.classList.contains("msg-pager")) el.dataset.pg = n; }
+function msgPager() {
+  return h("div", { class: "msg-pager", dir: "ltr" },
+    h("button", { class: "icon", type: "button", title: "First page (oldest messages)", "aria-label": "First page", onclick: () => msgGo(1) }, "⏮"),
+    h("label", { class: "pager-pos" }, "Page ", h("input", { type: "number", min: 1, inputmode: "numeric", class: "mp-in", "aria-label": "Page",
+      onchange: e => msgGo(+e.target.value), onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); msgGo(+e.target.value); } } }), " of ", h("b", { class: "mp-n" })),
+    h("button", { class: "icon", type: "button", title: "Last page (newest)", "aria-label": "Last page", onclick: () => { const b = $("#messages"); b.scrollTop = b.scrollHeight; } }, "⏭"),
+    h("span", { class: "muted small mp-more" }));
+}
+function msgCurrentPage() {
+  const box = $("#messages"), top = box.getBoundingClientRect().top + 40;
+  if (box.scrollHeight - box.scrollTop - box.clientHeight < 4) return S.mp ? S.mp.pages : 1; // at the bottom: the last page
+  for (const el of box.children) if (el.dataset.pg && el.getBoundingClientRect().bottom > top) return +el.dataset.pg;
+  return S.mp ? S.mp.pages : 1;
+}
+function renderMsgPager() {
+  const bar = $("#messages > .msg-pager");
+  if (!bar || !S.mp) return;
+  const inp = $(".mp-in", bar);
+  if (document.activeElement !== inp) inp.value = msgCurrentPage();
+  inp.max = S.mp.pages;
+  $(".mp-n", bar).textContent = S.mp.pages;
+  $(".mp-more", bar).textContent = S.mpLo > 1 ? "· scroll up for older" : "· start of chat";
+}
+async function msgLoadOlder() {
+  if (S.mpBusy || !S.chat || !S.mp || S.mpLo <= 1) return false;
+  S.mpBusy = true;
+  const id = S.chat.id, n = S.mpLo - 1, box = $("#messages");
+  let p;
+  try { p = await api("GET", `/api/chats/${id}/messages?page=${n}&size=${S.mp.size}`); } catch { S.mpBusy = false; return false; }
+  if (!S.chat || S.chat.id !== id) return false;
+  const frag = h("div");
+  for (const m of p.items) { if (rendered.has(m.id)) continue; rendered.add(m.id); appendMessage(m, frag); }
+  tagPage(frag, n);
+  const before = box.scrollHeight, anchor = $("#messages > .msg-pager");
+  (anchor ? anchor.after.bind(anchor) : box.prepend.bind(box))(...frag.children);
+  box.scrollTop += box.scrollHeight - before;
+  S.mpLo = n; S.mpBusy = false;
+  if (S.undoTurns) markUndo(S.undoTurns);
+  renderMsgPager();
+  return true;
+}
+// Jump to page n: earlier pages load in order, so there are never gaps.
+async function msgGo(n) {
+  if (!S.mp) return;
+  n = Math.max(1, Math.min(S.mp.pages, n | 0));
+  while (S.mpLo > n) { if (!(await msgLoadOlder())) break; }
+  const el = $(`#messages > [data-pg="${n}"]`);
+  if (el) { el.scrollIntoView({ block: "start" }); $("#messages").scrollTop -= 48; }
+  renderMsgPager();
+}
+$("#messages").addEventListener("scroll", () => {
+  if ($("#messages").scrollTop < 200) msgLoadOlder();
+  renderMsgPager();
+}, { passive: true });
 function scrollDown(force) {
   const box = $("#messages");
   if (force || box.scrollHeight - box.scrollTop - box.clientHeight < 160) box.scrollTop = box.scrollHeight;
@@ -463,8 +536,8 @@ function toolBlock(tc) {
   S.toolEls[tc.id] = el;
   return el;
 }
-function appendMessage(sm) {
-  const m = sm.msg, box = $("#messages");
+function appendMessage(sm, into) {
+  const m = sm.msg, box = into || $("#messages");
   if (m.role === "user") {
     let text = m.content || "", note = null;
     const END = "[/Editor changes]";
@@ -489,16 +562,14 @@ function appendMessage(sm) {
     text = text.replace(/\n*\[Attached file: ([^\]]+)\]\n```\n([\s\S]*?)\n```/g, (_, name, body) => { att.push(h("details", { class: "editor-note" }, h("summary", { text: "📄 " + name }), h("pre", { dir: "ltr", text: body }))); return ""; }).trim();
     const el = h("div", { class: "msg user", "data-id": sm.id }, h("div", { class: "body", dir: "auto" }, undoNote, note, imgs, ...att, text));
     box.append(el);
-    if (S.undoTurns) markUndo(S.undoTurns);
+    if (S.undoTurns && !into) markUndo(S.undoTurns);
   } else if (m.role === "assistant") {
-    if (S.streamEl) { S.streamEl.closest(".msg").remove(); S.streamEl = null; S.streamText = ""; }
+    if (S.streamEl && !into) { S.streamEl.closest(".msg").remove(); S.streamEl = null; S.streamText = ""; }
     const body = h("div", { class: "body", dir: "auto" });
     body.innerHTML = md(m.content || ""); fixDir(body);
     const wrap = h("div", { class: "msg assistant" + ((m.content || "").trim() ? "" : " steps-only") }, body);
     (m.tool_calls || []).forEach(tc => wrap.append(toolBlock(tc)));
-    if (sm.input_tokens || sm.output_tokens || sm.cost) {
-      wrap.append(h("div", { class: "usage", dir: "ltr", text: `in ${fmtN(sm.input_tokens)} · out ${fmtN(sm.output_tokens)} · ${money(sm.cost)}${sm.model ? " · " + sm.model : ""}` }));
-    }
+    if (sm.input_tokens || sm.output_tokens || sm.cost) wrap.append(costButton(sm));
     box.append(wrap);
   } else if (m.role === "tool") {
     const el = S.toolEls[m.tool_call_id];
@@ -513,7 +584,7 @@ function appendMessage(sm) {
       box.append(h("details", { class: "tool" }, h("summary", {}, h("span", { class: "tname", text: m.tool_name || "tool" }), h("span", { class: "targ", text: "result" })), out));
     }
   }
-  scrollDown();
+  if (!into) scrollDown();
 }
 function notice(text, err) {
   $("#messages").append(h("div", { class: "notice" + (err ? " err" : ""), dir: "auto", text }));
@@ -527,7 +598,7 @@ function onDelta(t) {
     S.streamText = "";
   }
   S.streamText += t;
-  S.streamEl.innerHTML = md(S.streamText); fixDir(S.streamEl);
+  S.streamEl.innerHTML = md(hideKeyNotes(S.streamText)); fixDir(S.streamEl);
   scrollDown();
 }
 function approvalCard(d) {
@@ -755,37 +826,140 @@ document.addEventListener("click", e => {
   if (sb.classList.contains("open") && !e.target.closest("#sidebar, [data-toggle-sidebar], #settings")) sb.classList.remove("open");
 });
 $("#btnTraceRefresh").addEventListener("click", resetTrace);
-function resetTrace() {
-  S.traceAfter = 0;
-  $("#traceList").replaceChildren();
-  if (traceOpen()) loadTraces();
-}
-async function loadTraces() {
-  if (!S.sel) return;
-  const q = S.sel.type === "chat" ? "chat_id=" + S.sel.id : "project_id=" + S.sel.id;
-  const sel = S.sel;
-  for (;;) {
-    const ts = await api("GET", `/api/traces?${q}&after=${S.traceAfter}`);
-    if (S.sel !== sel) return;
-    ts.forEach(addTrace);
-    if (ts.length < 500) break;
-  }
-  if (!$("#traceList").children.length) $("#traceList").append(h("div", { class: "muted small", text: "Nothing yet. System prompt, model requests/responses and tool calls appear here." }));
-}
-function addTrace(t) {
-  if (!traceOpen() || t.id <= S.traceAfter) return;
-  S.traceAfter = t.id;
+// Behind the scenes is paged on the server (fixed pages, page 1 = oldest).
+// The list keeps at most TRACE_KEEP pages in the DOM: scrolling up loads the
+// page before, scrolling down the page after, and the far end is dropped.
+const TRACE_SIZE = 50, TRACE_KEEP = 5;
+const T = { lo: 0, hi: 0, pages: 1, total: 0, lastId: 0, busy: false, gen: 0 };
+function traceQuery() { return S.sel ? (S.sel.type === "chat" ? "chat_id=" + S.sel.id : "project_id=" + S.sel.id) : ""; }
+function resetTrace() { jumpTrace(0); }
+function traceBlocks() { return $$("#traceList > .tpage"); }
+function traceEmpty() {
   const list = $("#traceList");
-  const ph = $(".muted", list); if (ph && list.children.length === 1) ph.remove();
+  if (!traceBlocks().some(b => b.children.length) && !$(".trace-empty", list))
+    list.append(h("div", { class: "muted small trace-empty", text: "Nothing yet. System prompt, model requests/responses and tool calls appear here." }));
+}
+async function fetchTracePage(params) {
+  const q = traceQuery(); if (!q) return null;
+  return api("GET", `/api/traces?${q}&size=${TRACE_SIZE}&${params}`);
+}
+function tracePageInfo(p) { T.pages = p.pages; T.total = p.total; T.lastId = Math.max(T.lastId, p.last_id || 0); }
+function traceBlock(p) {
+  const blk = h("div", { class: "tpage", "data-page": p.page });
+  p.items.forEach((t, i) => blk.append(traceItem(t, (p.page - 1) * p.size + i + 1)));
+  return blk;
+}
+// Open page n (0 = last) on its own; focusId scrolls to and opens that record.
+async function jumpTrace(n, opts = {}) {
+  const list = $("#traceList");
+  const gen = ++T.gen;
+  list.replaceChildren(); T.lo = T.hi = 0; T.lastId = 0; T.busy = true;
+  if (!traceOpen() || !S.sel) { T.busy = false; renderTracePager(); return; }
+  let p;
+  try { p = await fetchTracePage(opts.msgId ? "msg_id=" + opts.msgId : "page=" + n); }
+  catch (e) { T.busy = false; if (gen === T.gen) list.replaceChildren(h("div", { class: "muted small", text: e.message })); return; }
+  if (gen !== T.gen || !p) return;
+  tracePageInfo(p);
+  T.lo = T.hi = p.page;
+  list.append(traceBlock(p));
+  traceEmpty();
+  const focus = p.focus_id ? $(`.tr[data-id="${p.focus_id}"]`, list) : null;
+  if (focus) { focus.classList.add("focus"); focus.scrollIntoView({ block: "start" }); list.scrollTop = Math.max(0, list.scrollTop - 4); }
+  else if (n === 0 || n >= p.pages) list.scrollTop = list.scrollHeight;
+  else list.scrollTop = 0;
+  T.busy = false;
+  renderTracePager();
+  // a short page may not fill the panel: load neighbours until it scrolls
+  traceFill(gen);
+}
+async function traceFill(gen) {
+  const list = $("#traceList");
+  for (let i = 0; i < TRACE_KEEP - 1 && gen === T.gen && list.scrollHeight <= list.clientHeight + 40; i++) {
+    if (T.lo > 1) await traceLoad(-1); else if (T.hi < T.pages) await traceLoad(1); else break;
+  }
+}
+// Load the page before (dir -1) or after (dir 1) what is shown.
+async function traceLoad(dir) {
+  const n = dir < 0 ? T.lo - 1 : T.hi + 1;
+  if (T.busy || n < 1 || n > T.pages) return;
+  T.busy = true;
+  const gen = T.gen, list = $("#traceList");
+  let p;
+  try { p = await fetchTracePage("page=" + n); } catch { T.busy = false; return; }
+  if (gen !== T.gen || !p || p.page !== n) { T.busy = false; return; }
+  tracePageInfo(p);
+  const blk = traceBlock(p);
+  if (dir < 0) {
+    const before = list.scrollHeight;
+    list.prepend(blk); T.lo = n;
+    list.scrollTop += list.scrollHeight - before; // keep what is on screen still
+    while (traceBlocks().length > TRACE_KEEP) { traceBlocks().pop().remove(); T.hi--; }
+  } else {
+    list.append(blk); T.hi = n;
+    while (traceBlocks().length > TRACE_KEEP) {
+      const first = traceBlocks()[0], hgt = first.offsetHeight + 8;
+      first.remove(); T.lo++; list.scrollTop -= hgt;
+    }
+  }
+  T.busy = false;
+  renderTracePager();
+}
+$("#traceList").addEventListener("scroll", () => {
+  const list = $("#traceList");
+  if (list.scrollTop < 300) traceLoad(-1);
+  else if (list.scrollHeight - list.scrollTop - list.clientHeight < 300) traceLoad(1);
+  renderTracePager();
+}, { passive: true });
+// the page the top of the panel is showing
+function traceCurrentPage() {
+  const list = $("#traceList"), top = list.getBoundingClientRect().top + 8;
+  if (T.hi && list.scrollHeight - list.scrollTop - list.clientHeight < 4 && list.scrollTop > 0) return T.hi; // at the bottom: the newest page shown
+  for (const b of traceBlocks()) if (b.getBoundingClientRect().bottom > top) return +b.dataset.page;
+  return T.hi || 1;
+}
+function renderTracePager() {
+  const bar = $("#tracePager");
+  show(bar, T.total > 0);
+  if (!T.total) return;
+  const cur = traceCurrentPage();
+  const inp = $("#tracePageInput");
+  if (document.activeElement !== inp) inp.value = cur;
+  inp.max = T.pages;
+  $("#tracePages").textContent = T.pages;
+  $("#traceTotal").textContent = fmtN(T.total) + (T.total === 1 ? " record" : " records");
+  $("#traceFirst").disabled = $("#tracePrev").disabled = cur <= 1;
+  $("#traceLast").disabled = $("#traceNext").disabled = cur >= T.pages;
+}
+function traceGo(n) {
+  n = Math.max(1, Math.min(T.pages, n | 0));
+  const blk = $(`#traceList > .tpage[data-page="${n}"]`);
+  if (blk) { blk.scrollIntoView({ block: "start" }); renderTracePager(); return; }
+  jumpTrace(n);
+}
+$("#traceFirst").addEventListener("click", () => traceGo(1));
+$("#tracePrev").addEventListener("click", () => traceGo(traceCurrentPage() - 1));
+$("#traceNext").addEventListener("click", () => traceGo(traceCurrentPage() + 1));
+$("#traceLast").addEventListener("click", () => {
+  if (T.hi === T.pages) { const l = $("#traceList"); l.scrollTop = l.scrollHeight; renderTracePager(); } else jumpTrace(0);
+});
+$("#tracePageInput").addEventListener("change", e => traceGo(+e.target.value));
+$("#tracePageInput").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); traceGo(+e.target.value); } });
+// Open Behind the scenes at the turn that produced this reply.
+function openTraceForMessage(sm) {
+  if (!traceOpen()) { show($("#trace"), true); localStorage.setItem("trace", "1"); }
+  jumpTrace(0, { msgId: sm.id });
+}
+function traceItem(t, num) {
   let label = "";
   const d = t.data || {};
   if (t.kind === "tool_call" || t.kind === "tool_result") label = d.name || "";
-  if (t.kind === "request") label = (d.model || "") + " · " + ((d.messages || []).length) + " msgs";
+  if (t.kind === "request") label = (d.model || "") + " · " + ((d.messages || d.contents || []).length) + " msgs";
   if (t.kind === "response" && d.body && d.body.usage) label = `in ${fmtN(d.body.usage.input_tokens)} / out ${fmtN(d.body.usage.output_tokens)}` + (d.body.usage.cache_read ? ` · ${fmtN(d.body.usage.cache_read)} cached` : "") + (d.error ? " · error" : "");
+  if (d.truncated_raw) label = "cut (Settings > General: Behind the scenes record size)";
   const pre = h("pre");
-  const el = h("details", { class: "tr" },
-    h("summary", {}, h("span", { class: "k " + t.kind, text: t.kind }), h("span", { class: "muted", text: label }),
-      h("span", { class: "spacer" }), h("span", { class: "muted", text: (S.sel && S.sel.type === "project" ? "#" + t.chat_id + " " : "") + new Date(t.created * 1000).toLocaleTimeString() })),
+  const el = h("details", { class: "tr", "data-id": t.id },
+    h("summary", {}, h("span", { class: "tn muted", text: "#" + num }), h("span", { class: "k " + t.kind, text: t.kind }), h("span", { class: "muted lbl", text: label }),
+      h("span", { class: "spacer" }), h("span", { class: "muted tm", text: (S.sel && S.sel.type === "project" ? "#" + t.chat_id + " " : "") + new Date(t.created * 1000).toLocaleTimeString() })),
     pre);
   el.addEventListener("toggle", () => {
     if (el.open && !pre.textContent) {
@@ -794,9 +968,27 @@ function addTrace(t) {
       pre.textContent = typeof v === "string" ? v : JSON.stringify(v, null, 2);
     }
   });
+  return el;
+}
+// A record streamed live while the chat runs.
+function addTrace(t) {
+  if (!traceOpen() || T.busy && !T.hi || t.id <= T.lastId) return;
+  if (S.sel && S.sel.type === "chat" && t.chat_id !== S.sel.id) return;
+  const atTail = T.hi === T.pages || !T.total; // the newest page is on screen
+  T.total++; T.pages = Math.max(1, Math.ceil(T.total / TRACE_SIZE));
+  T.lastId = t.id;
+  if (!atTail) { renderTracePager(); return; }
+  const list = $("#traceList");
+  const em = $(".trace-empty", list); if (em) em.remove();
   const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 60;
-  list.append(el);
+  let blk = traceBlocks().pop();
+  if (!blk || +blk.dataset.page !== T.pages) {
+    blk = h("div", { class: "tpage", "data-page": T.pages }); list.append(blk); T.hi = T.pages; if (!T.lo) T.lo = T.pages;
+    while (traceBlocks().length > TRACE_KEEP) { const f = traceBlocks()[0], hgt = f.offsetHeight + 8; f.remove(); T.lo++; if (!atBottom) list.scrollTop -= hgt; }
+  }
+  blk.append(traceItem(t, T.total));
   if (atBottom) list.scrollTop = list.scrollHeight; // follow new items only when already at the bottom
+  renderTracePager();
 }
 
 // ---------- settings ----------
@@ -811,6 +1003,10 @@ async function openSettings() {
   show($("#settings"), true);
   const s = S.settings, f = $("#generalForm");
   for (const k of ["approval_mode", "remote_approval_mode", "agent_style", "summarize_level", "default_cost_cap", "shell_timeout_sec", "max_steps", "max_output_tokens", "custom_instructions"]) f[k].value = s[k] ?? "";
+  f.show_msg_cost.checked = !s.hide_msg_cost;
+  f.trace_max_kb.value = String(s.trace_max_kb || 0);
+  if (f.trace_max_kb.selectedIndex < 0) { f.trace_max_kb.append(h("option", { value: s.trace_max_kb, text: s.trace_max_kb + " KB" })); f.trace_max_kb.value = String(s.trace_max_kb); }
+  renderCtxDefaults();
   f.context_budget.value = String(s.context_budget || 0);
   if (f.context_budget.value === "" || f.context_budget.selectedIndex < 0) { f.context_budget.append(h("option", { value: s.context_budget, text: s.context_budget + " tokens" })); f.context_budget.value = String(s.context_budget); }
   f.default_provider_id.replaceChildren(h("option", { value: "0", text: "— first provider —" }), ...S.providers.map(p => h("option", { value: p.id, text: p.name })));
@@ -862,9 +1058,11 @@ $("#generalForm").addEventListener("submit", async e => {
     max_steps: +f.max_steps.value, max_output_tokens: +f.max_output_tokens.value,
     default_provider_id: +f.default_provider_id.value, default_model: f.default_model.value === OTHER ? "" : f.default_model.value,
     custom_instructions: f.custom_instructions.value, fallback_models: collectFallbacks(), silence_switch_sec: +f.switch_after_sec.value,
-    allowed_dirs: f.allowed_dirs.value.split("\n").map(x => x.trim()).filter(Boolean) };
+    allowed_dirs: f.allowed_dirs.value.split("\n").map(x => x.trim()).filter(Boolean), hide_msg_cost: !f.show_msg_cost.checked,
+    trace_max_kb: +f.trace_max_kb.value };
   try {
     S.settings = await api("PUT", "/api/settings", body);
+    applyCostPref();
     let msg = "Saved.";
     if (f.apply_all.checked && body.default_model) {
       const pid = body.default_provider_id || (S.providers[0] && S.providers[0].id);
@@ -1439,30 +1637,60 @@ $("#btnEpTest").addEventListener("click", async () => {
 // ---------- memory ----------
 async function renderMemories() {
   $("#memEnabled").checked = S.settings.memory_enabled !== false;
-  $("#memAuto").checked = S.settings.memory_auto !== "off";
+  const auto = S.settings.memory_auto || "ask";
+  $("#memAuto").value = auto === "on" ? "auto" : auto;
   $("#memAuto").disabled = !$("#memEnabled").checked;
-  const list = $("#memList");
+  const mp = $("#memProvider"), mm = S.settings.memory_model || {};
+  mp.replaceChildren(h("option", { value: "0", text: "Same as the chat's model" }), ...S.providers.map(p => h("option", { value: p.id, text: p.name })));
+  mp.value = String(mm.model ? mm.provider_id : 0);
+  memModels(mm.model || "");
+  const list = $("#memList"), pend = $("#memPending");
   let mems = [];
   try { mems = await api("GET", "/api/memories"); } catch (e) { list.textContent = e.message; return; }
-  if (!mems.length) { list.replaceChildren(h("p", { class: "muted small", text: "Nothing saved yet." })); return; }
-  list.replaceChildren(...mems.map(m => {
+  const src = m => {
+    const bits = [];
+    if (m.chat_id) bits.push(h("a", { href: "#", text: "chat #" + m.chat_id, title: "Open the chat this note came from", onclick: ev => { ev.preventDefault(); show($("#settings"), false); openChat(m.chat_id); } }));
+    bits.push(document.createTextNode(" " + new Date(m.updated * 1000).toLocaleDateString()));
+    return h("span", { class: "muted mem-src" }, ...bits);
+  };
+  const quote = m => m.source ? h("div", { class: "mem-quote muted small", dir: "auto", text: "“" + m.source + "”" }) : null;
+  const pending = mems.filter(m => m.status === "pending"), active = mems.filter(m => m.status !== "pending");
+  show(pend, pending.length > 0);
+  pend.replaceChildren(...(pending.length ? [h("h4", { text: `Suggested notes (${pending.length}) — approve to keep` })] : []), ...pending.map(m =>
+    h("div", { class: "mem pending" }, h("div", { class: "mem-text", dir: "auto" }, h("div", { text: m.text }), quote(m)), src(m),
+      h("button", { class: "primary", text: "Keep", onclick: async () => { await api("POST", `/api/memories/${m.id}/approve`); renderMemories(); } }),
+      h("button", { class: "danger", text: "Discard", onclick: async () => { await api("DELETE", "/api/memories/" + m.id); renderMemories(); } }))));
+  if (!active.length) { list.replaceChildren(h("p", { class: "muted small", text: "Nothing saved yet." })); return; }
+  list.replaceChildren(...active.map(m => {
     const inp = h("input", { value: m.text, dir: "auto" });
     const save = h("button", { class: "ghost hidden", text: "Save", onclick: async () => {
       try { await api("PUT", "/api/memories/" + m.id, { text: inp.value }); save.classList.add("hidden"); } catch (e) { alert(e.message); }
     } });
     inp.addEventListener("input", () => save.classList.remove("hidden"));
     inp.addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); save.click(); } });
-    return h("div", { class: "mem" }, inp,
-      h("span", { class: "muted", text: (m.chat_id ? "chat #" + m.chat_id + " · " : "") + new Date(m.updated * 1000).toLocaleDateString() }),
-      save,
+    return h("div", { class: "mem" }, h("div", { class: "mem-text" }, inp, quote(m)), src(m), save,
       h("button", { class: "danger", text: "Delete", onclick: async () => { await api("DELETE", "/api/memories/" + m.id); renderMemories(); } }));
   }));
 }
+async function memModels(current) {
+  const pid = +$("#memProvider").value;
+  const sel = $("#memModel");
+  show(sel.parentElement, !!pid);
+  if (!pid) return;
+  fillModelSelect(sel, await providerModelList(pid), current, "— provider's default model —");
+}
+async function saveMemModel() {
+  const pid = +$("#memProvider").value, sel = $("#memModel");
+  const model = pid ? (sel.value === OTHER ? "" : sel.value) || (S.providers.find(p => p.id === pid) || {}).default_model || "" : "";
+  try { S.settings = await api("PUT", "/api/settings", { ...S.settings, memory_model: { provider_id: model ? pid : 0, model } }); } catch (err) { alert(err.message); }
+}
+$("#memProvider").addEventListener("change", async () => { await memModels(""); saveMemModel(); });
+$("#memModel").addEventListener("change", e => { pickedModel(e.target); saveMemModel(); });
 $("#memEnabled").addEventListener("change", async e => {
   try { S.settings = await api("PUT", "/api/settings", { ...S.settings, memory_enabled: e.target.checked }); $("#memAuto").disabled = !e.target.checked; } catch (err) { alert(err.message); e.target.checked = !e.target.checked; }
 });
 $("#memAuto").addEventListener("change", async e => {
-  try { S.settings = await api("PUT", "/api/settings", { ...S.settings, memory_auto: e.target.checked ? "" : "off" }); } catch (err) { alert(err.message); e.target.checked = !e.target.checked; }
+  try { S.settings = await api("PUT", "/api/settings", { ...S.settings, memory_auto: e.target.value }); } catch (err) { alert(err.message); }
 });
 $("#memAdd").addEventListener("submit", async e => {
   e.preventDefault();
@@ -1635,6 +1863,7 @@ function applyShowSteps() {
   const on = localStorage.getItem("sark.showSteps") === "1";
   $("#showSteps").checked = on;
   $("#messages").classList.toggle("hide-steps", !on);
+  if (typeof msgFill === "function" && S.mp) msgFill();
 }
 $("#showSteps").addEventListener("change", e => { localStorage.setItem("sark.showSteps", e.target.checked ? "1" : "0"); applyShowSteps(); });
 applyShowSteps();
@@ -2099,3 +2328,164 @@ $("#btnNodeUnpair").addEventListener("click", async () => {
   if (!confirm("Unpair this PC from the online server? Revoke it in the online panel too.")) return;
   try { const r = await api("POST", "/api/node/unpair"); nodeStatusUI(r.status); $("#nodeForm").enabled.checked = false; } catch (err) { $("#nodeMsg").textContent = "✗ " + err.message; }
 });
+
+// ---------- tokens and cost per message, context inspector ----------
+function applyCostPref() { $("#messages").classList.toggle("no-cost", !!(S.settings && S.settings.hide_msg_cost)); }
+function hideKeyNotes(t) { return t.replace(/<keynotes>[\s\S]*?(<\/keynotes>|$)/gi, "").replace(/<keyn?o?t?e?s?$/i, ""); }
+function costButton(sm) {
+  return h("button", { type: "button", class: "msg-cost", dir: "ltr",
+    title: (sm.model ? sm.model + " · " : "") + "Click to see exactly what was sent to the model",
+    text: sarkCost.costLine(sm, { rate: S.fxRate || 0, priced: S.priced }), onclick: () => openInspector(sm) });
+}
+const tokN = n => fmtN(n) + " tok";
+function partBlock(p, open) {
+  const items = (p.items || []).length ? h("ul", { class: "ctx-items" }, ...p.items.map(x => h("li", { dir: "auto", text: x }))) : null;
+  return h("details", { class: "ctx-part", open: open ? "" : null },
+    h("summary", {}, h("span", { class: "ctx-label", text: p.label }), h("span", { class: "ctx-tok", dir: "ltr", text: tokN(p.tokens) })),
+    items, p.text ? h("pre", { class: "ctx-text", dir: "auto", text: p.text }) : null);
+}
+function partsBar(parts, total) {
+  const colors = { core: "#6b8afd", tool_notes: "#8f7cf6", tools: "#f59e0b", memories: "#ec4899", keynotes: "#14b8a6", custom: "#0ea5e9", project: "#22c55e",
+    agents_md: "#84cc16", summary: "#a855f7", history: "#64748b", tool_results: "#ef4444", message: "#111827", images: "#f97316", draft: "#9ca3af" };
+  return h("div", { class: "ctx-bar", dir: "ltr" }, ...parts.filter(p => p.tokens > 0).map(p =>
+    h("span", { title: `${p.label}: ${fmtN(p.tokens)} tokens`, style: `flex:${p.tokens};background:${colors[p.key] || "#999"}` })));
+}
+async function openInspector(sm) {
+  const body = $("#inspBody");
+  body.replaceChildren(h("p", { class: "muted", text: "Loading…" }));
+  show($("#inspector"), true);
+  let rec;
+  try { rec = await api("GET", `/api/chats/${sm.chat_id}/inspect/${sm.id}`); } catch (e) {
+    body.replaceChildren(h("p", { class: "muted", text: "No record for this reply (older than v0.4.1, or more than 200 requests ago)." }),
+      h("p", { class: "msg-cost static", dir: "ltr", text: sarkCost.costLine(sm, { rate: S.fxRate || 0, priced: S.priced }) }),
+      h("div", { class: "row" }, h("button", { type: "button", class: "insp-bts", text: "⟨/⟩ Behind the scenes of this reply", onclick: () => { show($("#inspector"), false); openTraceForMessage(sm); } })));
+    return;
+  }
+  const d = rec.data || {};
+  const parts = d.parts || [];
+  const rows = [
+    ["Model", d.model || sm.model || "—"],
+    ["Input (provider)", fmtN(d.input_tokens) + " tokens" + (d.cache_read ? ` (${fmtN(d.cache_read)} cached)` : "")],
+    ["Input (estimate of the parts)", fmtN(d.est_total) + " tokens"],
+    ["Output", fmtN(d.output_tokens) + " tokens"],
+    ["Cost", d.cost ? sarkCost.usd(d.cost) + (S.fxRate ? " · " + sarkCost.toman(d.cost, S.fxRate) : "") : d.priced === false ? "unknown (no price for this model)" : "$0"],
+  ];
+  body.replaceChildren(
+    h("div", { class: "ctx-sum" }, ...rows.map(([k, v]) => h("div", { class: "hi-row" }, h("span", { class: "muted", text: k }), h("b", { dir: "ltr", text: v })))),
+    partsBar(parts),
+    h("p", { class: "muted small", text: "Every part of the request, largest first. Token counts are estimates (about 4 characters per token, 2.5 for Persian); the provider's number above is exact. Open a part to read its full text." }),
+    ...[...parts].sort((a, b) => b.tokens - a.tokens).map(p => partBlock(p)),
+    h("details", { class: "ctx-part" }, h("summary", {}, h("span", { class: "ctx-label", text: "Raw request JSON" + (d.raw_truncated ? " (cut at 150 KB)" : "") }), h("span", { class: "ctx-tok muted", text: "keys and passwords hidden" })),
+      h("pre", { class: "ctx-text", dir: "ltr", text: (() => { try { return JSON.stringify(JSON.parse(d.raw_request), null, 2); } catch { return d.raw_request || ""; } })() })),
+    h("div", { class: "row" }, h("button", { type: "button", text: "Change what is sent…", onclick: () => { show($("#inspector"), false); openCtxDialog(); } }),
+      h("button", { type: "button", class: "insp-bts", text: "⟨/⟩ Behind the scenes of this reply", onclick: () => { show($("#inspector"), false); openTraceForMessage(sm); } })));
+}
+$("#btnInspClose").addEventListener("click", () => show($("#inspector"), false));
+$("#inspector").addEventListener("click", e => { if (e.target.id === "inspector") show($("#inspector"), false); });
+
+// ---------- context settings (per chat and defaults) ----------
+const CTX_GROUPS = ["files", "shell", "web", "browser", "servers", "admin", "pc", "memory", "github"];
+const CTX_FIELDS = [
+  ["tools", "Tools sent", [["auto", "On demand — a tiny loader; the model asks for groups it needs (default)"], ["all", "All tools every time"], ["none", "No tools (plain chat)"], ["groups", "Only the groups I pick"]]],
+  ["sticky_tools", "Tool groups loaded on demand", [["on", "Stay loaded for this chat (default)"], ["off", "Only for the current task"]]],
+  ["memories", "Memories", [["relevant", "Only notes related to my message (default)"], ["all", "All notes"], ["off", "None"]]],
+  ["history", "History", [["lean", "Lean — key notes + last few exchanges (default)"], ["full", "Full, summarized when it gets long"]]],
+  ["summarize", "Summary strength (full history)", [["light", "Light (at 85% of the budget)"], ["medium", "Medium (at 70%)"], ["aggressive", "Deep (at 55%)"], ["off", "Off"]]],
+  ["budget", "Context budget per request", [["16000", "16k tokens"], ["32000", "32k tokens (default when the model allows more)"], ["64000", "64k tokens"], ["128000", "128k tokens"], ["-1", "The model's whole window"]]],
+  ["core", "System prompt", [["full", "Full (default)"], ["compact", "Compact — for small models"]]],
+  ["custom_instr", "Custom instructions (Settings > General)", [["on", "Send (default)"], ["off", "Don't send"]]],
+  ["project_instr", "Project instructions", [["on", "Send (default)"], ["off", "Don't send"]]],
+  ["agents_md", "AGENTS.md of the working folder", [["on", "Send (default)"], ["off", "Don't send"]]],
+];
+// ctxDefault is what an inherited field means: the Settings > Context value
+// (for a chat) or the built-in default.
+function ctxDefault(k, forChat) {
+  const g = (forChat && S.settings && S.settings.context) || {};
+  const f = CTX_FIELDS.find(x => x[0] === k);
+  let v = g[k] != null && g[k] !== "" && g[k] !== 0 ? String(g[k]) : null;
+  if (v == null) {
+    if (k === "summarize") v = (S.settings && S.settings.summarize_level) || "medium";
+    else if (k === "budget") v = String((S.settings && S.settings.context_budget) || 32000);
+    else v = f[2][0][0];
+  }
+  const o = f[2].find(x => x[0] === v);
+  return (o ? o[1] : v).replace(/ \(default.*?\)/, "").replace(/ — .*/, "");
+}
+function ctxForm(prefs, forChat, groups) {
+  const box = h("div", { class: "ctx-form grid2" });
+  const els = {};
+  for (const [k, label, opts] of CTX_FIELDS) {
+    const sel = h("select", { name: k }, h("option", { value: "", text: (forChat ? "Default: " : "Built-in: ") + ctxDefault(k, forChat) }), ...opts.map(([v, t]) => h("option", { value: v, text: t })));
+    sel.value = prefs[k] == null || prefs[k] === 0 ? "" : String(prefs[k]);
+    if (sel.selectedIndex < 0) sel.value = "";
+    els[k] = sel;
+    box.append(h("label", {}, label, sel));
+  }
+  const topN = h("input", { type: "number", min: "0", max: "50", name: "memory_top_n", placeholder: "5", value: prefs.memory_top_n || "" });
+  const keep = h("input", { type: "number", min: "0", max: "50", name: "lean_keep", placeholder: "2", value: prefs.lean_keep || "" });
+  box.append(h("label", {}, "How many related notes (relevant)", topN), h("label", {}, "Earlier exchanges kept (lean)", keep));
+  const gbox = h("div", { class: "ctx-groups" }, ...(groups || CTX_GROUPS).map(g => {
+    const name = typeof g === "string" ? g : g.name;
+    const cb = h("input", { type: "checkbox", value: name });
+    cb.checked = (prefs.tool_groups || []).includes(name);
+    return h("label", { class: "check", title: g.desc || "" }, cb, " " + name);
+  }));
+  const gwrap = h("div", { class: "ctx-groups-wrap" }, h("span", { class: "muted small", text: "Tool groups to send:" }), gbox);
+  const syncG = () => show(gwrap, els.tools.value === "groups");
+  els.tools.addEventListener("change", syncG); syncG();
+  const wrap = h("div", {}, box, gwrap);
+  wrap.read = () => {
+    const o = {};
+    for (const [k] of CTX_FIELDS) { const v = els[k].value; if (v !== "") o[k] = k === "budget" ? +v : v; }
+    if (+topN.value) o.memory_top_n = +topN.value;
+    if (+keep.value) o.lean_keep = +keep.value;
+    if (o.tools === "groups") o.tool_groups = $$("input:checked", gbox).map(x => x.value);
+    return o;
+  };
+  return wrap;
+}
+function renderCtxDefaults() {
+  const f = ctxForm(S.settings.context || {}, false);
+  $("#ctxDefaults").replaceChildren(f);
+  $("#btnCtxDefaultsSave").onclick = async () => {
+    try { S.settings = await api("PUT", "/api/settings", { ...S.settings, context: f.read() }); $("#ctxDefaultsMsg").textContent = "Saved."; }
+    catch (err) { $("#ctxDefaultsMsg").textContent = err.message; }
+  };
+}
+async function openCtxDialog() {
+  if (!S.chat) return;
+  const body = $("#ctxBody");
+  body.replaceChildren(h("p", { class: "muted", text: "Loading…" }));
+  show($("#ctxDialog"), true);
+  let r;
+  try { r = await api("GET", `/api/chats/${S.chat.id}/context`); } catch (e) { body.replaceChildren(h("p", { class: "err-text", text: e.message })); return; }
+  renderCtxDialog(r);
+}
+function renderCtxDialog(r) {
+  const body = $("#ctxBody"), pv = r.preview;
+  const form = ctxForm(r.ctx || {}, true, pv && pv.groups);
+  const notes = h("textarea", { rows: 5, dir: "auto", placeholder: "Nothing yet. In lean mode the model adds 1–2 lines after each reply." });
+  notes.value = r.keynotes || "";
+  const msg = h("span", { class: "muted small" });
+  const est = pv ? h("div", { class: "ctx-est" },
+    h("div", { class: "hi-row" }, h("span", { text: "Next message will send about" }), h("b", { dir: "ltr", text: fmtN(pv.total) + " tokens" + (pv.total && S.fxRate ? "" : "") })),
+    h("div", { class: "muted small", dir: "ltr", text: `Effective: tools ${pv.prefs.tools}, memories ${pv.prefs.memories}, history ${pv.prefs.history}${pv.prefs.history === "lean" ? " (last " + pv.prefs.lean_keep + ")" : ""}, budget ${fmtN(pv.budget)} tokens` }),
+    partsBar(pv.parts), ...pv.parts.map(p => partBlock(p))) : h("p", { class: "err-text", text: r.preview_error || "" });
+  const loaded = (r.ctx && r.ctx.loaded) || [];
+  body.replaceChildren(...[
+    est,
+    h("h3", { text: "What to send in this chat" }), form,
+    loaded.length ? h("div", { class: "row" }, h("span", { class: "muted small", text: "Loaded on demand so far: " + loaded.join(", ") }),
+      h("button", { type: "button", class: "ghost", text: "Unload", onclick: () => saveCtx({ reset_loaded: true }) })) : null,
+    h("h3", { text: `Key notes (${(r.keynotes || "").split("\n").filter(Boolean).length}/${r.max_keynotes})` }),
+    h("p", { class: "muted small", text: "Short notes the model keeps about this chat in lean mode. They replace older messages. Edit or clear them freely; one note per line." }),
+    notes,
+    h("div", { class: "row" }, h("button", { class: "primary", type: "button", text: "Save", onclick: () => saveCtx({ ctx: form.read(), keynotes: notes.value }) }), msg)].filter(Boolean));
+  async function saveCtx(b) {
+    try { const nr = await api("PUT", `/api/chats/${S.chat.id}/context`, b); renderCtxDialog(nr); const m = $$("#ctxBody > .row > span.muted").pop(); if (m) m.textContent = "Saved. The estimate above is updated."; }
+    catch (err) { msg.textContent = err.message; }
+  }
+}
+$("#btnChatContext").addEventListener("click", openCtxDialog);
+$("#btnCtxClose").addEventListener("click", () => show($("#ctxDialog"), false));
+$("#ctxDialog").addEventListener("click", e => { if (e.target.id === "ctxDialog") show($("#ctxDialog"), false); });

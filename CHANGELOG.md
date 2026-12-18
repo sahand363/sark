@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.4.1 — 2026-12-18
+
+See and control what is sent to the model in every message, and page through the whole behind-the-scenes log.
+
+### Added (paging)
+- **Behind the scenes** opens on the newest page and loads older/newer pages as you scroll (at most 5 pages kept on screen), with a "Page N of M" bar, record count and first / previous / page box / next / last. Records are numbered.
+- Reply inspector: **⟨/⟩ Behind the scenes of this reply** jumps to that turn's first record.
+- Long chats open on the last 60 messages and load older pages on scroll up, with a "Page N of M" bar.
+- API: `GET /api/traces?page=N&size=M` (0 = last page) and `msg_id=ID`; `GET /api/chats/{id}?page_size=N`; `GET /api/chats/{id}/messages?page=N&size=M`. The old `after=` form still works.
+- Setting `trace_max_kb` (Settings > General): size limit per behind-the-scenes record — no limit (default), 16 MB, 4 MB, 512 KB, 128 KB. Before, every record was cut at 512 KB. Cut records are labelled.
+
+### Added
+- **Tokens and cost under each reply**: `in 1,234 · out 210 · $0.0004 · 118 Toman` (Toman from the USD→Toman rate; the cost is left out when the model's price is unknown). Settings > General: *Show tokens and cost under each message* (on by default).
+- **Context inspector**: click that line to see what the request contained — system prompt core, notes for loaded tools, AGENTS.md, memories (which ones), key notes, custom and project instructions, tool definitions (by group), summary, earlier messages (how many), tool results, the current message and images — each with an estimated token count and its full text, next to the provider's exact input count, plus the raw request JSON with keys hidden. Kept per request (last 200 per chat, ~400 KB cap each; deleted with the chat).
+- **Context dialog** (◎ in the chat header) with defaults in **Settings > Context**, and an estimate of the next message's tokens:
+  - Tools: *on demand* (default) / all / none / picked groups. On demand sends a small `load_tools` tool that lists the groups (files, shell, web, browser, servers, admin, pc, memory, github); the model loads what it needs and uses it in the same turn. Groups are also preloaded from words in the message (English and Persian: فایل, سرور, مرورگر, دیجیکالا, …) and for project chats (files, shell, GitHub). Loaded groups stay for the chat (switchable; *Unload* in the dialog).
+  - Memories: off / *relevant only* (default; word overlap with the message, top 5, adjustable) / all.
+  - History: *lean* (default: rolling key notes + the last 2 exchanges, adjustable) / full with summary. In lean mode the model ends replies with a hidden `<keynotes>` block; sark strips it from the reply and keeps up to 20 notes per chat, editable in the dialog. No extra model call.
+  - Summary strength per chat, context budget per chat (default 32k when the model's window is larger), switches for custom instructions, project instructions and AGENTS.md, and a *compact* system prompt for small models.
+- Settings > Memory: suggested notes wait for approval (*Suggest notes — I approve them*, the new default; or automatic, or off), each note shows the user's words it came from and links to its chat; an optional cheaper model for the memory review.
+- Sync: per-chat context settings and key notes travel with the chat; Settings > Context and the cost-line switch with the settings.
+- Persian guide: `docs/context-fa.md`.
+
+### Changed
+- A plain "سلام" in a new chat now sends about 0.5k tokens (was everything: every tool definition, every memory, the full system prompt). The system prompt core is shorter, and the notes about servers, GitHub, the web, the browser, PCs and memory are only sent when those tools are loaded.
+- Memories are sent as *background notes about the user — not tasks*, so weak models no longer act on them.
+- The memory review keeps only facts the user stated, each with a quote of the user's words (checked against the chat; notes without a matching quote are dropped); never one-off requests, formatting of a single text, or what the agent did.
+
 ## v0.4.0 — 2026-12-18
 
 The Windows app: one program on the PC that works like the online panel and stays in sync with it.

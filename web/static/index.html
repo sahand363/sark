@@ -133,6 +133,7 @@
         <span id="chatTokens" class="cost" dir="ltr" title="Total tokens used in this chat (input / output)"></span>
         <span id="chatCost" class="cost" title="Total cost of this chat"></span>
         <label class="cap" title="Cost cap for this chat (USD)">cap $<input id="chatCap" type="number" min="0" step="0.5"></label>
+        <button class="icon" id="btnChatContext" title="Context: what is sent to the model, and how much" aria-label="Context settings">◎</button>
         <button class="icon" data-toggle-trace title="Behind the scenes">⟨/⟩</button>
         <button class="icon only-mobile" id="btnChatMore" title="Model, project and cost cap">⋯</button>
         <button class="icon hidden" id="btnChatFiles" title="Project files">📁</button>
@@ -178,8 +179,40 @@
       <button class="icon" id="btnTraceRefresh" title="Refresh">↻</button>
       <button class="icon" data-toggle-trace title="Close">✕</button>
     </div>
+    <div id="tracePager" class="pager hidden" dir="ltr">
+      <button class="icon" id="traceFirst" type="button" title="First page" aria-label="First page">⏮</button>
+      <button class="icon" id="tracePrev" type="button" title="Previous page" aria-label="Previous page">‹</button>
+      <label class="pager-pos">Page <input id="tracePageInput" type="number" min="1" inputmode="numeric" aria-label="Page"> of <b id="tracePages">1</b></label>
+      <button class="icon" id="traceNext" type="button" title="Next page" aria-label="Next page">›</button>
+      <button class="icon" id="traceLast" type="button" title="Last page (newest)" aria-label="Last page">⏭</button>
+      <span class="muted small pager-total" id="traceTotal"></span>
+    </div>
     <div id="traceList" class="trace-list" dir="ltr"></div>
   </aside>
+</div>
+
+<!-- Context of one chat -->
+<div id="ctxDialog" class="overlay hidden">
+  <div class="sheet narrow">
+    <header class="sheet-head">
+      <strong>Context of this chat</strong>
+      <span class="spacer"></span>
+      <button class="icon" id="btnCtxClose" title="Close" aria-label="Close">✕</button>
+    </header>
+    <div class="tab" id="ctxBody"></div>
+  </div>
+</div>
+
+<!-- What one request sent -->
+<div id="inspector" class="overlay hidden">
+  <div class="sheet narrow">
+    <header class="sheet-head">
+      <strong>What was sent</strong>
+      <span class="spacer"></span>
+      <button class="icon" id="btnInspClose" title="Close" aria-label="Close">✕</button>
+    </header>
+    <div class="tab" id="inspBody"></div>
+  </div>
 </div>
 
 <!-- Settings -->
@@ -191,6 +224,7 @@
         <button data-tab="general" class="active">General</button>
         <button data-tab="providers">Providers</button>
         <button data-tab="servers">Servers</button>
+        <button data-tab="context">Context</button>
         <button data-tab="memory">Memory</button>
         <button data-tab="github">GitHub</button>
         <button data-tab="browser">Browser &amp; PCs</button>
@@ -283,10 +317,20 @@
           <label>Shell timeout (seconds)<input name="shell_timeout_sec" type="number" min="10"></label>
           <label>Max steps per run<input name="max_steps" type="number" min="1"></label>
           <label>Max output tokens per call<input name="max_output_tokens" type="number" min="256"></label>
+          <label>Behind the scenes: largest record kept
+            <select name="trace_max_kb">
+              <option value="0">No limit — keep every record in full (default)</option>
+              <option value="16384">16 MB</option>
+              <option value="4096">4 MB</option>
+              <option value="512">512 KB (before v0.4.1)</option>
+              <option value="128">128 KB</option>
+            </select>
+          </label>
         </div>
         <label>Allowed directories on this host (one absolute path per line). All host file access and shell commands are confined here.
           <textarea name="allowed_dirs" rows="4" dir="ltr"></textarea>
         </label>
+        <label class="check"><input type="checkbox" name="show_msg_cost"> Show tokens and cost under each message</label>
         <label>Custom instructions (added to every chat's system prompt)
           <textarea name="custom_instructions" rows="4" dir="auto"></textarea>
         </label>
@@ -347,12 +391,32 @@
       </form>
     </div>
 
+    <div class="tab hidden" id="tab-context">
+      <div class="card form">
+        <h3>What is sent to the model</h3>
+        <p class="muted small">Defaults for every chat. A chat can override them from its ◎ Context button. Fewer tools, notes and old messages mean fewer tokens per message.</p>
+        <div id="ctxDefaults"></div>
+        <div class="row"><button class="primary" type="button" id="btnCtxDefaultsSave">Save</button><span class="muted small" id="ctxDefaultsMsg"></span></div>
+      </div>
+    </div>
+
     <div class="tab hidden" id="tab-memory">
       <div class="card form">
         <h3>What sark remembers about you</h3>
         <label class="check"><input type="checkbox" id="memEnabled"> Let sark remember things about me across chats</label>
-        <label class="check"><input type="checkbox" id="memAuto"> After each task, review the chat and save what is worth remembering (one small extra request)</label>
-        <p class="muted small">These notes go into every chat's instructions. sark adds them when it learns something lasting (your stack, servers, projects, conventions, how you like answers). Edit or delete anything here; nothing else about you is kept besides your chats.</p>
+        <label>After each task, review the chat for things to remember
+          <select id="memAuto">
+            <option value="ask">Suggest notes — I approve them here (default)</option>
+            <option value="auto">Save notes automatically</option>
+            <option value="off">Off</option>
+          </select>
+        </label>
+        <div class="grid2" id="memModelRow">
+          <label>Model for the review<select id="memProvider"><option value="0">Same as the chat's model</option></select></label>
+          <label>&nbsp;<select id="memModel" dir="ltr"></select></label>
+        </div>
+        <p class="muted small">Only facts you state yourself are kept, each with the words it came from. Notes go to the model as background (not tasks), and only the ones related to your message unless you change it in Settings &gt; Context. Edit or delete anything here.</p>
+        <div id="memPending" class="mem-list"></div>
         <div id="memList" class="mem-list"></div>
         <form id="memAdd" class="row"><input name="text" dir="auto" placeholder="Add a note, e.g. I prefer Go and short answers" style="flex:1"><button class="primary" type="submit">Add</button></form>
         <div class="row"><span class="spacer"></span><button type="button" class="danger" id="btnMemClear">Forget everything</button></div>
@@ -625,6 +689,7 @@
   </div>
 </div>
 
+<script src="/costline.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

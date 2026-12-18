@@ -610,3 +610,62 @@ body:has(> #sandboxBanner) > .app { flex: 1 1 0; min-height: 0; height: auto; }
   a.button, .tab button { max-width: 100%; white-space: normal; text-align: center; }
   .tabs button { white-space: nowrap; }
 }
+
+/* v0.4.1: tokens and cost under replies, context inspector, Context dialog */
+.msg-cost { display: inline-block; font: 11px var(--mono); color: var(--muted); background: transparent; border: 0; box-shadow: none; backdrop-filter: none;
+  padding: 2px 6px; margin: 4px 10px 0; border-radius: 8px; cursor: pointer; opacity: .85; max-width: calc(100% - 20px); white-space: normal; text-align: start; }
+.msg-cost:hover, .msg-cost:focus-visible { background: var(--glass-soft); opacity: 1; text-decoration: underline dotted; }
+.msg-cost.static { cursor: default; margin: 0; }
+.messages.no-cost .msg-cost { display: none; }
+.sheet.narrow { width: min(760px, 96vw); }
+.ctx-sum { display: flex; flex-direction: column; gap: 4px; }
+.ctx-sum .hi-row, .ctx-est .hi-row { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.ctx-bar { display: flex; height: 10px; border-radius: 6px; overflow: hidden; gap: 1px; background: var(--border); min-height: 10px; }
+.ctx-bar span { min-width: 3px; }
+.ctx-part { border: 1px solid var(--border); border-radius: 12px; background: var(--glass); }
+.ctx-part > summary { display: flex; gap: 10px; align-items: center; padding: 8px 12px; cursor: pointer; list-style: none; }
+.ctx-part > summary::-webkit-details-marker { display: none; }
+.ctx-part > summary::before { content: "▸"; color: var(--muted); }
+.ctx-part[open] > summary::before { content: "▾"; }
+.ctx-label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ctx-tok { font: 12px var(--mono); color: var(--muted); white-space: nowrap; }
+.ctx-text { margin: 0; padding: 8px 12px 12px; max-height: 50vh; overflow: auto; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; border-top: 1px solid var(--border); }
+.ctx-items { margin: 0; padding: 4px 12px 8px 30px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.ctx-est { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 16px; background: var(--glass-soft); border: 1px solid var(--border); }
+.ctx-form { margin-bottom: 4px; }
+.ctx-form label { min-width: 0; }
+.ctx-form select { width: 100%; min-width: 0; }
+.ctx-groups-wrap { margin-top: 8px; }
+.ctx-groups { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 4px; }
+.mem-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.mem-text input { width: 100%; }
+.mem-quote { font-style: italic; overflow-wrap: anywhere; }
+.mem.pending { border-style: dashed; }
+.mem-src a { color: inherit; }
+#ctxBody h3 { margin: 6px 0 0; }
+#ctxBody > *, #inspBody > * { flex-shrink: 0; }
+#ctxBody textarea { min-height: 110px; }
+@media (max-width: 700px) {
+  .ctx-form.grid2 { grid-template-columns: 1fr; }
+  .mem .mem-text { flex: 1 0 100%; }
+}
+
+/* v0.4.1: paging for Behind the scenes and long chats */
+.pager { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; padding: 6px 12px; border-bottom: 1px solid var(--border); font-size: 12.5px; }
+.pager .icon, .msg-pager .icon { width: 30px; height: 30px; min-width: 30px; padding: 0; }
+.pager button:disabled { opacity: .35; cursor: default; }
+.pager-pos { display: inline-flex; flex-direction: row; align-items: center; gap: 5px; white-space: nowrap; margin: 0; font-size: 12.5px; }
+label.pager-pos > input { width: 58px; padding: 3px 6px; text-align: center; font-size: 12.5px; }
+.pager-total { margin-inline-start: auto; white-space: nowrap; }
+.trace-list > .tpage { display: flex; flex-direction: column; gap: 8px; flex: 0 0 auto; min-width: 0; }
+.tr > summary .tn { font: 11px var(--mono); flex: 0 0 auto; }
+.tr > summary .lbl { flex: 0 1 auto; }
+.tr > summary .tm { flex: 0 0 auto; }
+.tr.focus { border-color: var(--link); box-shadow: 0 0 0 2px color-mix(in srgb, var(--link) 35%, transparent); }
+.msg-pager { position: sticky; top: 0; z-index: 2; align-self: center; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: center;
+  padding: 4px 10px; border-radius: var(--pill); background: var(--glass-strong); border: 1px solid var(--glass-border); box-shadow: var(--shadow-sm);
+  backdrop-filter: var(--blur); -webkit-backdrop-filter: var(--blur); font-size: 12.5px; max-width: 100%; animation: none; }
+.msg-pager .mp-more { white-space: nowrap; }
+@media (max-width: 420px) { .msg-pager .mp-more { display: none; } }
+/* pages are added and dropped above what is on screen; the code keeps the position itself */
+.trace-list, .messages { overflow-anchor: none; }
