@@ -13,18 +13,35 @@
     if (t >= 10) return n(t) + " Toman";
     return String(+t.toPrecision(2)) + " Toman";
   }
-  // sm: stored message {input_tokens, output_tokens, cost}; o: {rate (Toman
-  // per $; 0 = unknown), priced (false = model price unknown)}
+  // money shows a USD amount the way the user chose (Settings > General):
+  // display "toman" (default; USD when the rate is unknown), "usd", "both",
+  // or "tokens" (no cost at all → "").
+  function money(v, o = {}) {
+    const d = o.display || "toman";
+    if (d === "tokens") return "";
+    if (d === "usd" || !(o.rate > 0)) return usd(v);
+    if (d === "both") return usd(v) + " · " + toman(v, o.rate);
+    return toman(v, o.rate);
+  }
+  // sm: stored message {input_tokens, output_tokens, cost, turn_usage?};
+  // o: {rate (Toman per $; 0 = unknown), priced (false = model price
+  // unknown), display}. With turn_usage the line is the sum of every request
+  // of the turn ("3 requests · in … · out …").
   function costLine(sm, o = {}) {
-    const parts = [`in ${n(sm.input_tokens)}`, `out ${n(sm.output_tokens)}`];
-    const known = !!sm.cost || o.priced !== false;
-    if (known && (sm.cost || 0) > 0) {
-      parts.push(usd(sm.cost));
-      if (o.rate > 0) parts.push(toman(sm.cost, o.rate));
+    const t = sm.turn_usage;
+    const src = t ? { input_tokens: t.input, output_tokens: t.output, cost: t.cost } : sm;
+    const parts = [];
+    if (t && t.requests > 1) parts.push(`${t.requests} requests`);
+    parts.push(`in ${n(src.input_tokens)}`, `out ${n(src.output_tokens)}`);
+    if (t && t.cached) parts.push(`${n(t.cached)} cached`);
+    const known = !!src.cost || o.priced !== false;
+    if (known && (src.cost || 0) > 0) {
+      const m = money(src.cost, o);
+      if (m) parts.push(m);
     }
     return parts.join(" · ");
   }
-  const api = { costLine, usd, toman };
+  const api = { costLine, usd, toman, money };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.sarkCost = api;
 })(typeof window !== "undefined" ? window : globalThis);

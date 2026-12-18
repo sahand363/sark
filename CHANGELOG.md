@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.4.3 — 2026-12-18
+
+Fewer tokens everywhere, and every control is a number you can see.
+
+### Changed (numbers instead of presets)
+- Settings > Context and the ◎ chat dialog: the *summary strength* words (light / medium / deep) are gone. Now: **summarize when a request reaches N tokens** (default 24,000; -1 = never; never above 90% of the model's window), **context budget** in tokens, **newest tool results sent whole** and **older tool results cut to N characters**, **largest tool result** (default 30,000 chars), **browser page snapshots sent whole** (default 1), and for the background requests **memory review characters per message / per reply / max output** and **summary max output**. Each characters field shows its token estimate. Old saved words still work (off = never).
+- Settings > General: the *Auto-summarization* select was removed (it is a number in Settings > Context).
+
+### Added
+- **Auto-continue nudge**: when a model stops mid-task with "now I'll …", "حالا … می‌کنم", a trailing ":" or an empty reply, sark adds a short hidden message (~30 tokens) and continues; max 2 per task by default. Mode off / auto / always, max per task, and rules per provider or model prefix (Settings > Context). Each nudge shows in the chat as a small line, in Behind the scenes, and as its own part in the inspector.
+- **Browser token trimming**: in each request only the newest page snapshot (number adjustable) is sent whole; older ones become `[older snapshot of URL removed, N chars]` (the saved chat is unchanged). After click/type/select/press only the **changed lines** of the page are sent (with their refs) when at most 60% of the page changed and the URL is the same; otherwise the whole page. Settings > Browser: action snapshot max chars (20,000), browser_snapshot max chars (40,000), change-list threshold %. The inspector shows a "Not sent (saved ~N tokens)" part. Screenshots are still only attached when the agent asks (unless "after every action" is picked).
+- **Settings > Context: "What a new chat message sends"** — each part and its tokens, updating as you edit.
+- **Persona bot**: numeric caps — public example lines (8,000 chars), private conversations (12,000), your own lines (4,000), earlier messages per person (10; was 30), max output tokens (1,500) — each with its token estimate. **What is sent**: the exact system prompt for a stranger and for you, section by section with tokens, plus the full text. **Suggested style lines**: a model (the bot's or one you pick) picks short lines from your own chat with the bot (and optionally your lines in the private conversations); lines with numbers, @, links or known names are dropped; each shows the line it came from; Keep adds it to the public example lines. Button or automatic every N of your messages. People list shows tokens per message and the last reply's in/out.
+- **Usage that adds up**: every model call is recorded. The line under a reply is now the **sum of every request of its turn** ("3 requests · in … · out …": tool steps, load_tools rounds, nudges). Summary and memory review are listed as background requests. Click the header tokens/cost to see the breakdown (replies, tool steps, after nudges, summary, memory review, other) — the lines plus the background entries equal the header exactly (test).
+- **Behind the scenes**: each model request shows tokens in / out / cached and its cost; tool results show their size in tokens; a running total at the top and a subtotal per page. Memory review and summary requests appear there with what they sent.
+- **Show cost as** (Settings > General): Toman (default; USD when the rate is unknown), USD, both, or tokens only. Applies to the header and the reply lines.
+- Size caps and visibility for background requests: memory review and summary record sent size, caps and usage in Behind the scenes.
+
+### Fixed
+- Phones: jumping to a chat page no longer leaves the first bubble under the page pill.
+
 ## v0.4.2 — 2026-12-18
 
 ### Fixed

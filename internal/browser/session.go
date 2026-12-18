@@ -15,13 +15,15 @@ import (
 
 	"github.com/sahand363/sark/internal/devices"
 	"github.com/sahand363/sark/internal/store"
+	"github.com/sahand363/sark/internal/textdiff"
 )
 
 const (
 	idleClose      = 10 * time.Minute // a chat's server Chromium closes after this long unused
 	permissionWait = 2 * time.Minute
-	actionSnapMax  = 20000 // snapshot chars attached to an action result
-	fullSnapMax    = 40000
+	actionSnapMax  = 20000 // default snapshot chars attached to an action result (Settings > Browser)
+	fullSnapMax    = 40000 // default chars of a browser_snapshot
+	diffMaxPct     = 60    // default: send only changed lines when at most this % of the page changed
 )
 
 // Target says which browser a chat uses.
@@ -293,6 +295,10 @@ type Session struct {
 	nodeRef map[string]string // tab/backend -> ref
 	docs    map[string]int64  // tab -> document backend id at the last snapshot
 	nextRef int
+
+	// last whole snapshot sent, per tab, for change-only action results
+	lastSnap map[string]string
+	lastTab  string
 }
 
 func (s *Session) resetDriver() {
@@ -300,6 +306,7 @@ func (s *Session) resetDriver() {
 	s.prepared = map[string]bool{}
 	s.refMu.Lock()
 	s.refs, s.nodeRef, s.docs = map[string]refInfo{}, map[string]string{}, map[string]int64{}
+	s.lastSnap, s.lastTab = nil, ""
 	s.refMu.Unlock()
 }
 
@@ -585,9 +592,19 @@ func cdpSnapshot(ctx context.Context, d Driver, tab string) (*compactTree, error
 
 // snapshot renders the current tab.
 func (s *Session) snapshot(ctx context.Context, d Driver, max int) (string, error) {
-	tab, err := s.curTab(ctx, d)
+	out, _, _, err := s.snapshotN(ctx, d, max)
 	if err != nil {
 		return "", err
+	}
+	return out[0], nil
+}
+
+// snapshotN reads the current tab once and renders it at each size.
+func (s *Session) snapshotN(ctx context.Context, d Driver, maxes ...int) ([]string, pageInfo, string, error) {
+	fail := func(err error) ([]string, pageInfo, string, error) { return nil, pageInfo{}, "", err }
+	tab, err := s.curTab(ctx, d)
+	if err != nil {
+		return fail(err)
 	}
 	s.prepare(ctx, d, tab)
 	var tree *compactTree
@@ -602,23 +619,23 @@ func (s *Session) snapshot(ctx context.Context, d Driver, max int) (string, erro
 				note = "\nNote: " + r.updateHint()
 			}
 		} else if err != nil {
-			return "", err
+			return fail(err)
 		}
 	}
 	if tree == nil {
 		pi = s.info(ctx, d, tab)
 		if d.Remote() && pi.URL != "" {
 			if err := CheckURL(pi.URL, true, s.prefs().Deny); err != nil {
-				return "", fmt.Errorf("the current tab is %s: %v", pi.URL, err)
+				return fail(fmt.Errorf("the current tab is %s: %v", pi.URL, err))
 			}
 		}
 		if tree, err = cdpSnapshot(ctx, d, tab); err != nil {
-			return "", err
+			return fail(err)
 		}
 	}
 	if d.Remote() && pi.URL != "" {
 		if err := CheckURL(pi.URL, true, s.prefs().Deny); err != nil {
-			return "", fmt.Errorf("the current tab is %s: %v", pi.URL, err)
+			return fail(fmt.Errorf("the current tab is %s: %v", pi.URL, err))
 		}
 	}
 	if tree.Doc != 0 {
@@ -634,22 +651,26 @@ func (s *Session) snapshot(ctx context.Context, d Driver, max int) (string, erro
 		s.docs[tab] = tree.Doc
 		s.refMu.Unlock()
 	}
-	s.refMu.Lock()
-	text, cut := renderAX(tree.toAX(), snapshotOpts{MaxChars: max, doc: tree.Doc, Passwords: tree.passwordSet(), tab: tab, refFor: s.refFor(tab),
-		onRef: func(ref string, i refInfo) { s.refs[ref] = i }})
-	s.refMu.Unlock()
-	var b strings.Builder
-	fmt.Fprintf(&b, "Page URL: %s\nPage title: %s\n", pi.URL, pi.Title)
-	b.WriteString("Page snapshot (use the [ref=…] values with browser_click / browser_type / browser_select / browser_hover):\n")
-	b.WriteString(text)
-	if cut || tree.Cut {
-		b.WriteString("\n… (snapshot cut here; the page is long. Act on what you see, or scroll with browser_press PageDown and snapshot again)")
+	var outs []string
+	for _, max := range maxes {
+		s.refMu.Lock()
+		text, cut := renderAX(tree.toAX(), snapshotOpts{MaxChars: max, doc: tree.Doc, Passwords: tree.passwordSet(), tab: tab, refFor: s.refFor(tab),
+			onRef: func(ref string, i refInfo) { s.refs[ref] = i }})
+		s.refMu.Unlock()
+		var b strings.Builder
+		fmt.Fprintf(&b, "Page URL: %s\nPage title: %s\n", pi.URL, pi.Title)
+		b.WriteString("Page snapshot (use the [ref=…] values with browser_click / browser_type / browser_select / browser_hover):\n")
+		b.WriteString(text)
+		if cut || tree.Cut {
+			fmt.Fprintf(&b, "\n… (snapshot cut here at %d chars, Settings > Browser; the page is long. Act on what you see, or scroll with browser_press PageDown and snapshot again)", max)
+		}
+		if pi.Ready != "" && pi.Ready != "complete" {
+			b.WriteString("\n(the page is still loading; if content you expect is missing, call browser_wait with time_sec 3–5 and look again)")
+		}
+		b.WriteString(note)
+		outs = append(outs, b.String())
 	}
-	if pi.Ready != "" && pi.Ready != "complete" {
-		b.WriteString("\n(the page is still loading; if content you expect is missing, call browser_wait with time_sec 3–5 and look again)")
-	}
-	b.WriteString(note)
-	return b.String(), nil
+	return outs, pi, tab, nil
 }
 
 func (s *Session) header(d Driver) string {
@@ -732,11 +753,103 @@ func (s *Session) after(ctx context.Context, d Driver, did string) (string, erro
 func (s *Session) afterWait(ctx context.Context, d Driver, did string, wait time.Duration) (string, error) {
 	time.Sleep(400 * time.Millisecond)
 	waitReady(ctx, d, s.tab, wait)
-	snap, err := s.snapshot(ctx, d, actionSnapMax)
+	p := s.prefs()
+	am, fm := SnapLimits(p)
+	outs, _, tab, err := s.snapshotN(ctx, d, fm, am)
 	if err != nil {
 		return s.header(d) + did + "\n(could not read the page afterwards: " + err.Error() + ")", nil
 	}
-	return s.header(d) + did + "\n\n" + snap, nil
+	full, action := outs[0], outs[1]
+	prev, had := s.lastSnap[tab]
+	had = had && s.lastTab == tab
+	s.remember(tab, full)
+	if had {
+		if diff, ok := ChangeOnly(prev, full, p.DiffMaxPct, am); ok {
+			return s.header(d) + did + "\n\n" + diff, nil
+		}
+	}
+	return s.header(d) + did + "\n\n" + action, nil
+}
+
+func (s *Session) remember(tab, full string) {
+	if s.lastSnap == nil {
+		s.lastSnap = map[string]string{}
+	}
+	s.lastSnap[tab], s.lastTab = full, tab
+}
+
+// SnapLimits returns the action and full snapshot sizes in characters.
+func SnapLimits(p store.BrowserPrefs) (action, full int) {
+	action, full = actionSnapMax, fullSnapMax
+	if p.ActionSnapMax > 0 {
+		action = max(p.ActionSnapMax, 1000)
+	}
+	if p.FullSnapMax > 0 {
+		full = max(p.FullSnapMax, 1000)
+	}
+	return action, max(full, action)
+}
+
+// ChangeOnly turns a new snapshot into the list of lines that changed since
+// prev (same page URL), with a header the agent's context trimming knows.
+// It returns false when the URL changed, the change is larger than pct % of
+// the page, or the list would not fit in limit characters.
+func ChangeOnly(prev, cur string, pct, limit int) (string, bool) {
+	if pct < 0 {
+		return "", false
+	}
+	if pct == 0 {
+		pct = diffMaxPct
+	}
+	pu, pt, pb := splitSnap(prev)
+	cu, ct, cb := splitSnap(cur)
+	if pu != cu || pu == "" {
+		return "", false
+	}
+	diff, changed, ok := textdiff.Lines(pb, cb, 1)
+	if !ok {
+		return "", false
+	}
+	n := strings.Count(cb, "\n") + 1
+	if changed*100 > pct*n {
+		return "", false
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Page URL: %s\n", cu)
+	if ct != pt {
+		fmt.Fprintf(&b, "Page title: %s\n", ct)
+	}
+	if changed == 0 {
+		b.WriteString("Page changes since the previous snapshot of this tab: none (the page looks the same; its [ref=…] values are still valid).")
+		return b.String(), true
+	}
+	fmt.Fprintf(&b, "Page changes since the previous snapshot of this tab (%d of %d lines; \"+ \" added, \"- \" removed, other lines unchanged; every [ref=…] you saw is still valid; call browser_snapshot for the whole page):\n", changed, n)
+	b.WriteString(diff)
+	fmt.Fprintf(&b, "(changes only: %d chars instead of the whole page's %d)", b.Len(), len(cur))
+	if b.Len() > limit {
+		return "", false
+	}
+	return b.String(), true
+}
+
+// splitSnap splits a rendered snapshot into URL, title and the lines after
+// the "Page snapshot" header.
+func splitSnap(s string) (url, title, body string) {
+	for {
+		line, rest, ok := strings.Cut(s, "\n")
+		switch {
+		case strings.HasPrefix(line, "Page URL: "):
+			url = strings.TrimPrefix(line, "Page URL: ")
+		case strings.HasPrefix(line, "Page title: "):
+			title = strings.TrimPrefix(line, "Page title: ")
+		case strings.HasPrefix(line, "Page snapshot ("):
+			return url, title, rest
+		}
+		if !ok {
+			return url, title, ""
+		}
+		s = rest
+	}
 }
 
 // ---------- tool actions ----------
@@ -744,11 +857,13 @@ func (s *Session) afterWait(ctx context.Context, d Driver, did string, wait time
 // Snapshot returns the accessibility snapshot of the current tab.
 func (s *Session) Snapshot(ctx context.Context, env Env) (string, error) {
 	return s.do(ctx, env, func(d Driver) (string, error) {
-		snap, err := s.snapshot(ctx, d, fullSnapMax)
+		_, fm := SnapLimits(s.prefs())
+		outs, _, tab, err := s.snapshotN(ctx, d, fm)
 		if err != nil {
 			return "", err
 		}
-		return s.header(d) + snap, nil
+		s.remember(tab, outs[0])
+		return s.header(d) + outs[0], nil
 	})
 }
 

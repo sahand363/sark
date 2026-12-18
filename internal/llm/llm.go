@@ -87,6 +87,7 @@ type Message struct {
 	IsError    bool       `json:"is_error,omitempty"`
 	Images     []Image    `json:"images,omitempty"`  // screenshots in tool results, attachments in user messages
 	MidRun     bool       `json:"mid_run,omitempty"` // user message that arrived while the agent was working
+	Nudge      bool       `json:"nudge,omitempty"`   // hidden auto-continue nudge added by sark, not typed by the user
 }
 
 // Image is a base64-encoded picture attached to a tool result.

@@ -40,7 +40,50 @@ func cleanPrefs(p store.ContextPrefs) store.ContextPrefs {
 	p.ProjectInstr = oneOf(p.ProjectInstr, "on", "off")
 	p.AgentsMD = oneOf(p.AgentsMD, "on", "off")
 	p.Core = oneOf(p.Core, "full", "compact")
+	clamp := func(v *int, lo, hi int) {
+		if *v != 0 {
+			*v = min(max(*v, lo), hi)
+		}
+	}
+	if p.SummarizeAt != -1 {
+		clamp(&p.SummarizeAt, 2000, 2_000_000)
+	}
+	if p.SummarizeAt != 0 {
+		p.Summarize = "" // the number replaces the old strength word
+	}
+	clamp(&p.ClipKeep, 1, 200)
+	clamp(&p.ClipChars, 200, 200_000)
+	clamp(&p.KeepSnapshots, 1, 50)
+	clamp(&p.ToolOutputMax, 1000, 200_000)
+	clamp(&p.MemUserChars, 100, 50_000)
+	clamp(&p.MemAgentChars, 0, 50_000)
+	clamp(&p.MemMaxOut, 100, 32_000)
+	clamp(&p.SummaryMaxOut, 256, 32_000)
 	return p
+}
+
+// POST /api/context/preview {context}: what the first message of a new chat
+// would send with these Settings > Context values (not saved).
+func (s *Server) previewDefaultContext(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Context store.ContextPrefs `json:"context"`
+		Text    string             `json:"text"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	set, err := s.st.GetSettings()
+	if err != nil {
+		httpError(w, 500, err.Error())
+		return
+	}
+	set.Context = cleanPrefs(in.Context)
+	pv, err := s.ag.PreviewDefault(set, in.Text)
+	if err != nil {
+		httpError(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, pv)
 }
 
 func (s *Server) chatContextReply(w http.ResponseWriter, r *http.Request, c store.Chat) {
@@ -124,4 +167,67 @@ func (s *Server) approveMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]bool{"ok": true})
+}
+
+// GET /api/chats/{id}/usage: the header totals split by kind of request,
+// and every background request (summary, memory review) on its own.
+func (s *Server) chatUsage(w http.ResponseWriter, r *http.Request) {
+	c, err := s.st.GetChat(pathID(r))
+	if err != nil {
+		notFoundOr500(w, err)
+		return
+	}
+	us, err := s.st.ChatUsage(c.ID)
+	if err != nil {
+		httpError(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, usageBreakdown(c, us))
+}
+
+type usageCat struct {
+	Key      string  `json:"key"`
+	Label    string  `json:"label"`
+	Requests int     `json:"requests"`
+	Input    int64   `json:"input"`
+	Output   int64   `json:"output"`
+	Cached   int64   `json:"cached"`
+	Cost     float64 `json:"cost"`
+}
+
+func usageBreakdown(c store.Chat, us []store.Usage) map[string]any {
+	order := []usageCat{{Key: store.UsageReply, Label: "Replies"}, {Key: store.UsageToolStep, Label: "Tool steps"}, {Key: store.UsageNudge, Label: "After nudges"},
+		{Key: store.UsageSummary, Label: "Summary"}, {Key: store.UsageMemory, Label: "Memory review"}, {Key: store.UsageTitle, Label: "Title"}, {Key: "other", Label: "Other (before v0.4.3)"}}
+	idx := map[string]int{}
+	for i, o := range order {
+		idx[o.Key] = i
+	}
+	var bg []store.Usage
+	var in, out int64
+	var cost float64
+	for _, u := range us {
+		i, ok := idx[u.Kind]
+		if !ok {
+			i = idx["other"]
+		}
+		o := &order[i]
+		o.Requests++
+		o.Input += int64(u.Input)
+		o.Output += int64(u.Output)
+		o.Cached += int64(u.Cached)
+		o.Cost += u.Cost
+		in, out, cost = in+int64(u.Input), out+int64(u.Output), cost+u.Cost
+		if u.MsgID == 0 {
+			bg = append(bg, u)
+		}
+	}
+	o := &order[idx["other"]] // totals counted before usage rows existed
+	o.Input += max(c.TokensIn-in, 0)
+	o.Output += max(c.TokensOut-out, 0)
+	o.Cost += max(c.Cost-cost, 0)
+	if bg == nil {
+		bg = []store.Usage{}
+	}
+	return map[string]any{"categories": order, "background": bg,
+		"total": map[string]any{"input": c.TokensIn, "output": c.TokensOut, "cost": c.Cost}}
 }

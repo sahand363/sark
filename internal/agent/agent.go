@@ -251,18 +251,6 @@ func Cost(pr store.Price, u llm.Usage) float64 {
 	return in*pr.Input/1e6 + float64(u.OutputTokens)*pr.Output/1e6
 }
 
-func summarizeThreshold(level string) float64 {
-	switch level {
-	case "light":
-		return 0.85
-	case "medium", "":
-		return 0.70
-	case "aggressive", "lean":
-		return 0.55
-	}
-	return 0 // off
-}
-
 // ---------- loop ----------
 
 type runEnv struct {
@@ -285,13 +273,24 @@ type runEnv struct {
 }
 
 func (a *Agent) env(chatID int64) (*runEnv, error) {
-	e := &runEnv{turn: a.st.LastUserMessageID(chatID)}
-	var err error
-	if e.chat, err = a.st.GetChat(chatID); err != nil {
+	c, err := a.st.GetChat(chatID)
+	if err != nil {
 		return nil, err
 	}
-	if e.settings, err = a.st.GetSettings(); err != nil {
+	set, err := a.st.GetSettings()
+	if err != nil {
 		return nil, err
+	}
+	return a.envWith(c, set)
+}
+
+// envWith builds the run environment of a chat under the given settings
+// (chat ID 0 = a new, empty chat, for the Settings > Context preview).
+func (a *Agent) envWith(c store.Chat, set store.Settings) (*runEnv, error) {
+	e := &runEnv{chat: c, settings: set}
+	var err error
+	if c.ID != 0 {
+		e.turn = a.st.LastUserMessageID(c.ID)
 	}
 	if e.chat.ProjectID != 0 {
 		if p, err := a.st.GetProject(e.chat.ProjectID); err == nil {
@@ -354,7 +353,7 @@ func (a *Agent) env(chatID int64) (*runEnv, error) {
 				e.repoErr = "no GitHub token is saved; the user must add one in Settings > GitHub"
 			default:
 				e.repo = &gh.Repo{Slug: e.project.GitHubRepo, Dir: workdir, Base: e.project.GitHubBranch,
-					Mode: e.project.GitHubMode, Token: tok, ChatID: chatID}
+					Mode: e.project.GitHubMode, Token: tok, ChatID: c.ID}
 			}
 		}
 	}
@@ -411,6 +410,8 @@ func (a *Agent) loop(r *Run) {
 	noImages := false
 	rounds := 0
 	retried := false
+	usedTools, nudges, afterNudge := false, 0, false
+	turn := a.st.LastUserMessageID(r.ChatID) // usage of this run is summed under this turn
 	for step := 0; ; step++ {
 		if r.ctx.Err() != nil {
 			state = "stopped"
@@ -442,8 +443,7 @@ func (a *Agent) loop(r *Run) {
 			r.emit("notice", fmt.Sprintf("Cost cap reached: $%.4f of $%g. Raise the cap for this chat to continue, then press Resume.", e.chat.Cost, e.chat.CostCap))
 			return
 		}
-		if th := summarizeThreshold(e.prefs.Summarize); th > 0 && !sumFailed && (float64(e.chat.LastContextTokens) >= th*float64(e.price.Context) ||
-			(e.prefs.Summarize == "lean" && e.chat.LastContextTokens >= leanTrigger && a.unsummarized(e.chat) > 8)) {
+		if th := SummarizeTrigger(e.prefs, e.price.Context); th > 0 && !sumFailed && e.chat.LastContextTokens >= th && a.unsummarized(e.chat) > 4 {
 			if err := a.summarize(r, e); err != nil {
 				if r.ctx.Err() != nil {
 					state = "stopped"
@@ -478,7 +478,8 @@ func (a *Agent) loop(r *Run) {
 		if resp != nil {
 			a.trace(r, "request", json.RawMessage(resp.RawRequest))
 			if len(resp.RawResponse) > 0 {
-				a.trace(r, "response", map[string]any{"body": json.RawMessage(resp.RawResponse), "elapsed_sec": time.Since(started).Seconds(), "error": errString(err)})
+				a.trace(r, "response", map[string]any{"body": json.RawMessage(resp.RawResponse), "elapsed_sec": time.Since(started).Seconds(), "error": errString(err),
+					"usage": map[string]int{"in": resp.Usage.InputTokens, "out": resp.Usage.OutputTokens, "cached": resp.Usage.CacheRead}, "cost": respCost(e, resp)})
 			}
 		}
 		if resp != nil && (resp.Message.Content != "" || len(resp.Message.ToolCalls) > 0 || resp.Usage.OutputTokens > 0) {
@@ -506,8 +507,22 @@ func (a *Agent) loop(r *Run) {
 				log.Printf("save message: %v", aerr)
 			}
 			a.recordRequest(r.ChatID, m.ID, e, parts, resp, cost)
-			_ = a.st.AddChatCost(r.ChatID, cost, resp.Usage.InputTokens+resp.Usage.OutputTokens, resp.Usage.InputTokens, resp.Usage.OutputTokens)
+			kind := store.UsageReply
+			switch {
+			case len(m.Msg.ToolCalls) > 0:
+				kind = store.UsageToolStep
+			case afterNudge:
+				kind = store.UsageNudge
+			}
+			_ = a.st.AddUsage(&store.Usage{ChatID: r.ChatID, Turn: turn, MsgID: m.ID, Kind: kind, Model: e.chat.Model,
+				Input: resp.Usage.InputTokens, Output: resp.Usage.OutputTokens, Cached: resp.Usage.CacheRead, Cost: cost}, resp.Usage.InputTokens+resp.Usage.OutputTokens)
 			r.emit("message", m)
+			if us, uerr := a.st.ChatUsage(r.ChatID); uerr == nil {
+				anchors, _ := store.TurnTotals(us)
+				if t, ok := anchors[m.ID]; ok {
+					r.emit("turn_usage", map[string]any{"turn": turn, "msg_id": m.ID, "usage": t})
+				}
+			}
 			if c, cerr := a.st.GetChat(r.ChatID); cerr == nil {
 				r.emit("cost", map[string]any{"total": c.Cost, "cap": c.CostCap, "priced": e.priced, "tokens_in": c.TokensIn, "tokens_out": c.TokensOut})
 			}
@@ -518,7 +533,7 @@ func (a *Agent) loop(r *Run) {
 				r.emit("notice", "Stopped.")
 				return
 			}
-			if isContextOverflow(err) && !retriedCtx && summarizeThreshold(e.prefs.Summarize) > 0 {
+			if isContextOverflow(err) && !retriedCtx && e.prefs.SummarizeAt >= 0 {
 				retriedCtx = true
 				r.emit("notice", "Context window exceeded; summarizing and retrying…")
 				if serr := a.summarize(r, e); serr == nil {
@@ -570,9 +585,23 @@ func (a *Agent) loop(r *Run) {
 		}
 		retried = false
 		if len(resp.Message.ToolCalls) == 0 {
+			mode, maxN := NudgeFor(e.settings.Nudge, e.pid, e.chat.Model)
+			if usedTools && nudges < maxN && ShouldNudge(mode, resp.Message.Content) && r.ctx.Err() == nil {
+				nudges++
+				nm := &store.StoredMessage{ChatID: r.ChatID, Msg: llm.Message{Role: "user", Content: NudgeText, Nudge: true}}
+				if err := a.st.AddMessage(nm); err != nil {
+					log.Printf("save nudge: %v", err)
+				}
+				a.trace(r, "nudge", map[string]any{"text": NudgeText, "tokens_est": EstTokens(NudgeText), "mode": mode, "count": nudges, "max": maxN,
+					"reply_tail": tail(resp.Message.Content, 200)})
+				r.emit("message", nm)
+				afterNudge = true
+				continue
+			}
 			state = "idle"
 			return
 		}
+		usedTools, afterNudge = true, false
 		interrupted := false
 		for _, tc := range resp.Message.ToolCalls {
 			var out string
@@ -582,15 +611,23 @@ func (a *Agent) loop(r *Run) {
 			} else {
 				out, isErr, interrupted = a.execTool(r, e, tc)
 			}
+			out = clipTo(out, e.prefs.ToolOutMax)
 			tm := &store.StoredMessage{ChatID: r.ChatID, Msg: llm.Message{Role: "tool", ToolCallID: tc.ID, ToolName: tc.Name, Content: out, IsError: isErr, Images: e.images}}
 			e.images = nil
 			if err := a.st.AddMessage(tm); err != nil {
 				log.Printf("save tool message: %v", err)
 			}
-			a.trace(r, "tool_result", map[string]any{"id": tc.ID, "name": tc.Name, "output": out, "is_error": isErr})
+			a.trace(r, "tool_result", map[string]any{"id": tc.ID, "name": tc.Name, "output": out, "is_error": isErr, "chars": len(out), "tokens_est": EstTokens(out)})
 			r.emit("message", tm)
 		}
 	}
+}
+
+func respCost(e *runEnv, resp *llm.Response) float64 {
+	if resp.CostUSD != nil {
+		return *resp.CostUSD
+	}
+	return Cost(e.price, resp.Usage)
 }
 
 func errString(err error) string {
@@ -706,14 +743,6 @@ func isContextOverflow(err error) bool {
 
 // history returns messages after the summary point, with the summary
 // prepended and dangling tool calls repaired.
-// Lean context: summarize as soon as a request reaches leanTrigger tokens,
-// keep only about leanKeep tokens of recent messages verbatim, and shorten
-// old tool output harder.
-const (
-	leanTrigger = 12000
-	leanKeep    = 4000
-)
-
 // unsummarized counts messages after the last summary.
 func (a *Agent) unsummarized(c store.Chat) int {
 	rows, err := a.st.Messages(c.ID, c.SummarizedUpto)
@@ -723,10 +752,10 @@ func (a *Agent) unsummarized(c store.Chat) int {
 	return len(rows)
 }
 
-func (a *Agent) history(c store.Chat, lean bool) ([]llm.Message, error) {
+func (a *Agent) history(c store.Chat, p Prefs) ([]llm.Message, TrimStats, error) {
 	rows, err := a.st.Messages(c.ID, c.SummarizedUpto)
 	if err != nil {
-		return nil, err
+		return nil, TrimStats{}, err
 	}
 	var out []llm.Message
 	if c.Summary != "" {
@@ -738,11 +767,99 @@ func (a *Agent) history(c store.Chat, lean bool) ([]llm.Message, error) {
 		m.Content = midRunText(m)
 		msgs = append(msgs, m)
 	}
-	keep, limit := 8, 2000
-	if lean {
-		keep, limit = 4, 800
+	msgs = sanitize(msgs)
+	keep, st := TrimSnapshots(msgs, p.KeepSnaps)
+	st.ClippedChars = clipOldToolResults(msgs, p.ClipKeep, p.ClipChars, keep)
+	return append(out, keepRecentImages(msgs, 2)...), st, nil
+}
+
+// TrimStats says what was left out of a request to save tokens (the saved
+// messages themselves are not changed).
+type TrimStats struct {
+	Snapshots    int `json:"snapshots"`     // older page snapshots replaced by a one-line stub
+	SnapChars    int `json:"snap_chars"`    // characters those snapshots had
+	ClippedChars int `json:"clipped_chars"` // characters cut from older tool results
+}
+
+// snapKind tells whether a tool result carries a whole page snapshot
+// ("full"), only the changed lines of one ("diff"), or neither.
+func snapKind(m llm.Message) string {
+	if m.Role != "tool" || !strings.HasPrefix(m.ToolName, "browser_") {
+		return ""
 	}
-	return append(out, keepRecentImages(clipOldToolResults(sanitize(msgs), keep, limit), 2)...), nil
+	switch {
+	case strings.Contains(m.Content, "\nPage snapshot ("):
+		return "full"
+	case strings.Contains(m.Content, "\nPage changes since the previous snapshot"):
+		return "diff"
+	}
+	return ""
+}
+
+// TrimSnapshots keeps the newest keep full page snapshots (and the change
+// lists that came after the oldest of them) and replaces every older
+// snapshot in the request by a one-line stub. It returns the indexes of the
+// snapshots it kept whole.
+func TrimSnapshots(msgs []llm.Message, keep int) (map[int]bool, TrimStats) {
+	var st TrimStats
+	kept := map[int]bool{}
+	keep = max(keep, 1)
+	boundary, fulls := -1, 0
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if snapKind(msgs[i]) == "full" {
+			fulls++
+			if fulls == keep {
+				boundary = i
+				break
+			}
+		}
+	}
+	if boundary < 0 { // fewer full snapshots than keep: nothing to trim
+		for i := range msgs {
+			if snapKind(msgs[i]) != "" {
+				kept[i] = true
+			}
+		}
+		return kept, st
+	}
+	for i := range msgs {
+		k := snapKind(msgs[i])
+		if k == "" {
+			continue
+		}
+		if i >= boundary {
+			kept[i] = true
+			continue
+		}
+		c := msgs[i].Content
+		head := c
+		if j := strings.Index(c, "Page URL: "); j >= 0 {
+			head = c[:j]
+		}
+		head = strings.TrimSpace(head)
+		if r := []rune(head); len(r) > 300 {
+			head = string(r[:300]) + "…"
+		}
+		url := ""
+		if j := strings.Index(c, "Page URL: "); j >= 0 {
+			url = c[j+10:]
+			if e := strings.IndexByte(url, '\n'); e >= 0 {
+				url = url[:e]
+			}
+		}
+		what := "snapshot"
+		if k == "diff" {
+			what = "page changes"
+		}
+		stub := fmt.Sprintf("[older %s of %s removed, %d chars]", what, url, len(c))
+		if head != "" {
+			stub = head + "\n" + stub
+		}
+		st.Snapshots++
+		st.SnapChars += len(c) - len(stub)
+		msgs[i].Content = stub
+	}
+	return kept, st
 }
 
 // keepRecentImages drops screenshots from all but the newest keep tool
@@ -784,7 +901,7 @@ func stripImages(msgs []llm.Message) bool {
 // clipOldToolResults shortens tool outputs except the newest keep ones; old
 // file dumps and command logs are the bulk of a long chat and rarely needed
 // verbatim. The model can always re-run the tool.
-func clipOldToolResults(msgs []llm.Message, keep, limit int) []llm.Message {
+func clipOldToolResults(msgs []llm.Message, keep, limit int, skip map[int]bool) (cutChars int) {
 	// Keep the clip boundary still for `keep` more results at a time, so the
 	// already-sent (and cached) part of the history does not change each step.
 	total := 0
@@ -798,7 +915,7 @@ func clipOldToolResults(msgs []llm.Message, keep, limit int) []llm.Message {
 	}
 	seen := 0
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role != "tool" {
+		if msgs[i].Role != "tool" || skip[i] {
 			continue
 		}
 		seen++
@@ -806,10 +923,11 @@ func clipOldToolResults(msgs []llm.Message, keep, limit int) []llm.Message {
 			continue
 		}
 		if r := []rune(msgs[i].Content); len(r) > limit {
+			cutChars += len(r) - limit
 			msgs[i].Content = string(r[:limit/2]) + fmt.Sprintf("\n…[%d characters of this old tool output omitted to save context; run the tool again if you need it]…\n", len(r)-limit) + string(r[len(r)-limit/2:])
 		}
 	}
-	return msgs
+	return cutChars
 }
 
 // sanitize makes sure every tool call is followed by its result and drops

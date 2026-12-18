@@ -669,3 +669,24 @@ label.pager-pos > input { width: 58px; padding: 3px 6px; text-align: center; fon
 @media (max-width: 420px) { .msg-pager .mp-more { display: none; } }
 /* pages are added and dropped above what is on screen; the code keeps the position itself */
 .trace-list, .messages { overflow-anchor: none; }
+/* v0.4.3: numbers for what is sent, usage breakdown */
+.ctx-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.ctx-table th, .ctx-table td { text-align: start; padding: 4px 6px; border-bottom: 1px solid var(--border); vertical-align: top; }
+.ctx-table td.num, .ctx-table th:not(:first-child) { text-align: end; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ctx-table td:first-child { width: 100%; min-width: 0; }
+.ctx-table td .ctx-part { margin: 0; border: 0; padding: 0; }
+.ctx-table tr.total td { font-weight: 600; border-bottom: 0; }
+.tokest { font-weight: normal; }
+.nudge-note { align-self: center; max-width: 90%; padding: 2px 10px; }
+.nudge-note > summary { cursor: pointer; }
+.nudge-rule { flex-wrap: wrap; gap: 6px; }
+.nudge-rule input:not([type=number]) { flex: 1 1 10em; min-width: 0; }
+.pb-sugg { align-items: center; gap: 6px; }
+.pb-side > summary { flex-wrap: wrap; }
+.pb-side > summary .ctx-label { flex: 1 0 10em; min-width: 10em; }
+.pb-side > summary .ctx-tok { white-space: normal; }
+.tsub { padding: 2px 4px; border-bottom: 1px dashed var(--border); }
+.trace-totals { padding: 4px 12px; }
+.trace-totals:empty { display: none; }
+#chatTokens, #chatCost { cursor: pointer; }
+.ctx-table td .ctx-tok { display: none; }

@@ -15,13 +15,16 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sahand363/sark/internal/app"
 	"github.com/sahand363/sark/internal/llm"
 	"github.com/sahand363/sark/internal/procx"
 )
 
-const maxToolOutput = 30000
+// maxToolOutput is the hard ceiling of one tool result; the setting
+// Prefs.ToolOutMax (default 30000) cuts it further.
+const maxToolOutput = 200000
 
 func schema(s string) json.RawMessage { return json.RawMessage(s) }
 
@@ -538,11 +541,21 @@ func intArg(m map[string]any, k string, def int) int {
 	return def
 }
 
-func clip(s string) string {
-	if len(s) <= maxToolOutput {
+func clip(s string) string { return clipTo(s, maxToolOutput) }
+
+// clipTo keeps the first two thirds and the last third of n bytes of s.
+func clipTo(s string, n int) string {
+	if n <= 0 || len(s) <= n {
 		return s
 	}
-	h := maxToolOutput * 2 / 3
-	t := maxToolOutput - h
-	return s[:h] + fmt.Sprintf("\n…[%d bytes omitted]…\n", len(s)-h-t) + s[len(s)-t:]
+	h := n * 2 / 3
+	t := n - h
+	for h > 0 && !utf8.RuneStart(s[h]) {
+		h--
+	}
+	st := len(s) - t
+	for st < len(s) && !utf8.RuneStart(s[st]) {
+		st++
+	}
+	return s[:h] + fmt.Sprintf("\n…[%d bytes omitted; limit %d, Settings > Context]…\n", st-h, n) + s[st:]
 }

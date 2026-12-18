@@ -64,12 +64,15 @@ func (a *Agent) reflectMemory(chatID int64) {
 	for _, m := range rows {
 		switch m.Msg.Role {
 		case "user":
+			if m.Msg.Nudge {
+				continue
+			}
 			userChars += len(m.Msg.Content)
 			users = append(users, m.Msg.Content)
-			tr.WriteString("USER: " + clipStr(m.Msg.Content, 4000) + "\n")
+			tr.WriteString("USER: " + clipStr(m.Msg.Content, e.prefs.MemUser) + "\n")
 		case "assistant":
 			if strings.TrimSpace(m.Msg.Content) != "" {
-				tr.WriteString("AGENT: " + clipStr(m.Msg.Content, 300) + "\n")
+				tr.WriteString("AGENT: " + clipStr(m.Msg.Content, e.prefs.MemAgent) + "\n")
 			}
 		}
 	}
@@ -90,8 +93,9 @@ func (a *Agent) reflectMemory(chatID int64) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	req := llm.Request{Model: model, System: memSystem, MaxTokens: 1500,
-		Messages: []llm.Message{{Role: "user", Content: "Existing notes:\n" + ex.String() + "\nNew conversation:\n" + tr.String()}}}
+	userMsg := "Existing notes:\n" + ex.String() + "\nNew conversation:\n" + tr.String()
+	req := llm.Request{Model: model, System: memSystem, MaxTokens: e.prefs.MemMaxOut,
+		Messages: []llm.Message{{Role: "user", Content: userMsg}}}
 	resp, err := llm.Stream(ctx, pc, req, nil)
 	if err != nil {
 		log.Printf("memory reflect: %v", err)
@@ -101,7 +105,12 @@ func (a *Agent) reflectMemory(chatID int64) {
 	if resp.CostUSD != nil {
 		cost = *resp.CostUSD
 	}
-	_ = a.st.AddChatCost(chatID, cost, e.chat.LastContextTokens, resp.Usage.InputTokens, resp.Usage.OutputTokens)
+	_ = a.st.AddUsage(&store.Usage{ChatID: chatID, Turn: a.st.LastUserMessageID(chatID), Kind: store.UsageMemory, Model: model,
+		Input: resp.Usage.InputTokens, Output: resp.Usage.OutputTokens, Cached: resp.Usage.CacheRead, Cost: cost}, e.chat.LastContextTokens)
+	// Shown under Behind the scenes, so this background request is visible too.
+	_, _ = a.st.AddTrace(chatID, "memory_review", map[string]any{"model": model, "sent_tokens_est": EstTokens(memSystem) + EstTokens(userMsg),
+		"usage": map[string]int{"in": resp.Usage.InputTokens, "out": resp.Usage.OutputTokens, "cached": resp.Usage.CacheRead}, "cost": cost, "max_output_tokens": e.prefs.MemMaxOut,
+		"caps": map[string]int{"user_chars": e.prefs.MemUser, "agent_chars": e.prefs.MemAgent}, "request": userMsg, "response": resp.Message.Content})
 	n := applyMemoryJSON(a.st, chatID, resp.Message.Content, len(mems), users, mode != "auto")
 	_ = a.st.SetKV(key, newLast)
 	if n > 0 {

@@ -91,6 +91,10 @@ func Open(dir string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
+	if _, err := db.Exec(usageSchema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
 	if err := st.initPersona(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
@@ -217,6 +221,8 @@ type Settings struct {
 	HideMsgCost        bool             `json:"hide_msg_cost"`  // hide the tokens/cost line under each reply
 	MemoryModel        ModelRef         `json:"memory_model"`   // model that reviews chats for memories (zero = the chat's model)
 	TraceMaxKB         int              `json:"trace_max_kb"`   // Behind the scenes: largest record kept whole, in KB (0 = no limit, keep everything in full)
+	Nudge              NudgeSettings    `json:"nudge"`          // auto-continue nudge
+	CostDisplay        string           `json:"cost_display"`   // toman ("" = default) | usd | both | tokens (hide cost)
 }
 
 // ContextPrefs says what goes into each model request. Empty fields inherit:
@@ -236,6 +242,32 @@ type ContextPrefs struct {
 	ProjectInstr string   `json:"project_instr,omitempty"` // on | off
 	AgentsMD     string   `json:"agents_md,omitempty"`     // on | off
 	Core         string   `json:"core,omitempty"`          // full | compact
+	// Numeric caps (0 = inherit / built-in default; -1 = off where noted).
+	SummarizeAt   int `json:"summarize_at,omitempty"`    // summarize older messages when a request reaches this many tokens (-1 = never)
+	ClipKeep      int `json:"clip_keep,omitempty"`       // newest tool results sent whole
+	ClipChars     int `json:"clip_chars,omitempty"`      // older tool results are cut to this many characters
+	KeepSnapshots int `json:"keep_snapshots,omitempty"`  // browser page snapshots sent in full (older ones become a one-line stub)
+	ToolOutputMax int `json:"tool_output_max,omitempty"` // largest tool result stored and sent, in characters
+	MemUserChars  int `json:"mem_user_chars,omitempty"`  // memory review: characters per user message
+	MemAgentChars int `json:"mem_agent_chars,omitempty"` // memory review: characters per agent reply
+	MemMaxOut     int `json:"mem_max_out,omitempty"`     // memory review: max output tokens
+	SummaryMaxOut int `json:"summary_max_out,omitempty"` // summary: max output tokens
+}
+
+// NudgeRule sets the auto-continue nudge for one provider and/or model prefix.
+type NudgeRule struct {
+	ProviderID int64  `json:"provider_id,omitempty"` // 0 = any provider
+	Model      string `json:"model,omitempty"`       // model name prefix ("" = any model)
+	Mode       string `json:"mode"`                  // off | auto | always
+	Max        int    `json:"max,omitempty"`         // nudges per turn (0 = the default)
+}
+
+// NudgeSettings: when a model stops mid-task without calling a tool, sark
+// can add a short hidden nudge and continue.
+type NudgeSettings struct {
+	Mode  string      `json:"mode,omitempty"` // off | auto (default) | always (whenever tools were used)
+	Max   int         `json:"max,omitempty"`  // nudges per turn (default 2)
+	Rules []NudgeRule `json:"rules,omitempty"`
 }
 
 // ExitProxy is the "browse through another server" setting. The password is
@@ -251,11 +283,14 @@ type ExitProxy struct {
 
 // BrowserPrefs are the Settings > Browser choices.
 type BrowserPrefs struct {
-	Default     string   `json:"default"`      // "server" | "device:<id>" | "ask"
-	Deny        []string `json:"deny"`         // sites the agent may never open in the PC's Chrome (and subdomains)
-	Screenshots string   `json:"screenshots"`  // off | on (when the agent asks) | always (after every action)
-	AskPassword bool     `json:"ask_password"` // typing into a password field needs approval in chat
-	Set         bool     `json:"set"`          // saved at least once (so an emptied deny list stays empty)
+	Default       string   `json:"default"`                   // "server" | "device:<id>" | "ask"
+	Deny          []string `json:"deny"`                      // sites the agent may never open in the PC's Chrome (and subdomains)
+	Screenshots   string   `json:"screenshots"`               // off | on (when the agent asks) | always (after every action)
+	AskPassword   bool     `json:"ask_password"`              // typing into a password field needs approval in chat
+	Set           bool     `json:"set"`                       // saved at least once (so an emptied deny list stays empty)
+	ActionSnapMax int      `json:"action_snap_max,omitempty"` // characters of the page snapshot after an action (0 = 20000)
+	FullSnapMax   int      `json:"full_snap_max,omitempty"`   // characters of a browser_snapshot (0 = 40000)
+	DiffMaxPct    int      `json:"diff_max_pct,omitempty"`    // after an action send only changed lines when they are at most this % of the page (0 = 60, -1 = always send the whole page)
 	// ReleaseAfterMin: minutes after a task that used the PC's Chrome ends
 	// (with no browser call since) before sark detaches from its tabs, which
 	// removes Chrome's "started debugging" bar. nil = default (2), 0 = never.
@@ -833,7 +868,7 @@ func (s *Store) ResetRunningStates() error {
 
 // DeleteChat removes a chat and its messages/traces.
 func (s *Store) DeleteChat(id int64) error {
-	for _, q := range []string{`DELETE FROM messages WHERE chat_id=?`, `DELETE FROM traces WHERE chat_id=?`, `DELETE FROM file_snapshots WHERE chat_id=?`, `DELETE FROM ctx_records WHERE chat_id=?`, `DELETE FROM chats WHERE id=?`} {
+	for _, q := range []string{`DELETE FROM messages WHERE chat_id=?`, `DELETE FROM traces WHERE chat_id=?`, `DELETE FROM file_snapshots WHERE chat_id=?`, `DELETE FROM ctx_records WHERE chat_id=?`, `DELETE FROM usage_log WHERE chat_id=?`, `DELETE FROM chats WHERE id=?`} {
 		if _, err := s.db.Exec(q, id); err != nil {
 			return err
 		}
@@ -853,6 +888,8 @@ type StoredMessage struct {
 	OutputTokens int         `json:"output_tokens,omitempty"`
 	Cost         float64     `json:"cost,omitempty"`
 	Created      int64       `json:"created"`
+	Turn         *TurnUsage  `json:"turn_usage,omitempty"` // on the newest assistant message of a turn: the sum of all its requests
+	InTurn       bool        `json:"in_turn,omitempty"`    // counted in its turn's line (show no line of its own)
 }
 
 // AddMessage appends a message.
@@ -1134,6 +1171,7 @@ func (s *Store) MessagePageN(chatID int64, n, size int) (MessagePage, error) {
 		return p, err
 	}
 	p.Items, err = s.messagesRange(chatID, from-1, last)
+	s.attachTurnUsage(chatID, p.Items)
 	return p, err
 }
 

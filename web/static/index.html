@@ -179,6 +179,7 @@
       <button class="icon" id="btnTraceRefresh" title="Refresh">↻</button>
       <button class="icon" data-toggle-trace title="Close">✕</button>
     </div>
+    <div id="traceTotals" class="trace-totals muted small" dir="ltr"></div>
     <div id="tracePager" class="pager hidden" dir="ltr">
       <button class="icon" id="traceFirst" type="button" title="First page" aria-label="First page">⏮</button>
       <button class="icon" id="tracePrev" type="button" title="Previous page" aria-label="Previous page">‹</button>
@@ -207,7 +208,7 @@
 <div id="inspector" class="overlay hidden">
   <div class="sheet narrow">
     <header class="sheet-head">
-      <strong>What was sent</strong>
+      <strong id="inspTitle">What was sent</strong>
       <span class="spacer"></span>
       <button class="icon" id="btnInspClose" title="Close" aria-label="Close">✕</button>
     </header>
@@ -294,16 +295,7 @@
               <option value="autonomous">Fully autonomous</option>
             </select>
           </label>
-          <label>Auto-summarization
-            <select name="summarize_level">
-              <option value="off">Off</option>
-              <option value="light">Light (at 85% of context)</option>
-              <option value="medium">Medium (at 70%) — default</option>
-              <option value="aggressive">Aggressive (at 55%)</option>
-              <option value="lean">Lean — summary + last few messages only (cheapest)</option>
-            </select>
-          </label>
-          <label>Max context sent per request
+          <label>Max context sent per request (tokens; a chat can set its own in Settings &gt; Context)
             <select name="context_budget">
               <option value="0">Model limit (from pricing table)</option>
               <option value="16000">16k tokens (~12k words)</option>
@@ -311,6 +303,14 @@
               <option value="64000">64k tokens (~48k words) — recommended</option>
               <option value="100000">100k tokens</option>
               <option value="200000">200k tokens</option>
+            </select>
+          </label>
+          <label>Show cost as
+            <select name="cost_display">
+              <option value="toman">Toman (default; USD when the rate is unknown)</option>
+              <option value="usd">USD</option>
+              <option value="both">USD and Toman</option>
+              <option value="tokens">Hide cost — tokens only</option>
             </select>
           </label>
           <label>Default cost cap per chat (USD)<input name="default_cost_cap" type="number" min="0" step="0.5"></label>
@@ -396,7 +396,19 @@
         <h3>What is sent to the model</h3>
         <p class="muted small">Defaults for every chat. A chat can override them from its ◎ Context button. Fewer tools, notes and old messages mean fewer tokens per message.</p>
         <div id="ctxDefaults"></div>
+        <h4>Auto-continue nudge</h4>
+        <p class="muted small">Some models stop in the middle of a task with “now I'll …” and no tool call. Then sark can add a short hidden message (<span id="nudgeTok"></span>) asking it to go on. <b>auto</b>: only when the reply looks unfinished (announces a next step, ends with “:”, or is empty). <b>always</b>: after every reply without a tool call in a task that used tools. Each nudge shows in Behind the scenes and in the reply's context.</p>
+        <div class="grid2" id="nudgeBox">
+          <label>Mode<select name="nudge_mode"><option value="auto">auto (default)</option><option value="always">always when tools were used</option><option value="off">off</option></select></label>
+          <label>Nudges per task, max<input type="number" name="nudge_max" min="0" max="20" dir="ltr" placeholder="2"></label>
+        </div>
+        <div id="nudgeRules"></div>
         <div class="row"><button class="primary" type="button" id="btnCtxDefaultsSave">Save</button><span class="muted small" id="ctxDefaultsMsg"></span></div>
+      </div>
+      <div class="card">
+        <h3>What a new chat message sends</h3>
+        <p class="muted small">Each part of the first request of a new chat with the settings above (before you save), for an example message. Token counts are estimates: about 4 characters per token, 2.5 for Persian.</p>
+        <div id="ctxDefaultTable"></div>
       </div>
     </div>
 
@@ -477,6 +489,31 @@
           <label>Public example lines (safe for anyone to see; used with everyone)<textarea name="public_samples" rows="5" dir="auto" placeholder="Lines in your style with nothing private in them, e.g.&#10;Sahand: آره بابا، حتماً 😄"></textarea></label>
           <label class="check"><input type="checkbox" name="samples_public"> Also use my private conversations and my own chat with the bot for everyone (risky: they can leak)</label>
           <p class="muted small">You can also chat with the bot yourself: open your chat under People and tick “This is me”. Everything you type to it is then used, word for word, as an example of how you write.</p>
+          <h4>What each message sends (numbers)</h4>
+          <div class="grid2 pb-nums">
+            <label>Public example lines, max characters <span class="muted small tokest" data-for="public_max_chars"></span><input name="public_max_chars" type="number" min="-1" step="500" dir="ltr" placeholder="8000"></label>
+            <label>Private conversations, max characters (only you, unless shared) <span class="muted small tokest" data-for="private_max_chars"></span><input name="private_max_chars" type="number" min="-1" step="500" dir="ltr" placeholder="12000"></label>
+            <label>Your own lines to the bot, max characters <span class="muted small tokest" data-for="own_max_chars"></span><input name="own_max_chars" type="number" min="-1" step="500" dir="ltr" placeholder="4000"></label>
+            <label>Earlier messages of the same person <span class="muted small" id="pbHistEst"></span><input name="history_msgs" type="number" min="-1" max="200" dir="ltr" placeholder="10"></label>
+            <label>Max output tokens per reply<input name="max_out_tokens" type="number" min="64" max="32000" step="100" dir="ltr" placeholder="1500"></label>
+          </div>
+          <p class="muted small">The newest part is kept when text is longer than its cap. -1 sends none. Thinking tokens count as output.</p>
+          <h4>Suggested style lines</h4>
+          <p class="muted small">A model reads your own chat with the bot (and, if you tick it, your lines in the private conversations) and picks short lines that show how you write. Lines with numbers, @, links or names are dropped. Kept lines go to <i>Public example lines</i>.</p>
+          <div class="row">
+            <label style="flex:1">Suggest with<select name="suggest_provider_id"></select></label>
+            <label style="flex:1">Model<input name="suggest_model" dir="ltr" placeholder="the bot's model"></label>
+          </div>
+          <div class="grid2">
+            <label>Characters of your text read per run <span class="muted small tokest" data-for="suggest_max_chars"></span><input name="suggest_max_chars" type="number" min="500" step="500" dir="ltr" placeholder="6000"></label>
+            <label>Suggest automatically after every N of your messages (0 = only the button)<input name="suggest_every" type="number" min="0" dir="ltr" placeholder="0"></label>
+          </div>
+          <label class="check"><input type="checkbox" name="suggest_from_samples"> Also read my lines in the private conversations</label>
+          <div class="row"><button type="button" id="btnPbSuggest">Suggest lines</button><span class="muted small" id="pbSuggestMsg"></span></div>
+          <div id="pbSuggestions"></div>
+          <h4>What is sent</h4>
+          <p class="muted small">The exact system prompt and history the next message sends, with the values above (before you save). Open a part to read it.</p>
+          <div id="pbPreview"></div>
           <label>Notice sent at the start of every new chat<textarea name="notice" rows="2" dir="auto"></textarea></label>
           <label>Message when a limit is reached<input name="limit_text" dir="auto"></label>
           <div class="row">
@@ -568,6 +605,16 @@
         </div>
         <p class="muted small warn-text" id="bpShotWarn">Screenshots and page text go to your model provider. With a contributor / training mode (for example muse-spark contributor) they may be used for training — on your PC that can include your own accounts. Prefer “Off” or “When the agent asks” there.</p>
         <label class="check"><input type="checkbox" name="ask_password"> Ask me in chat before the agent types into a password field</label>
+        <h4>Page text sent to the model</h4>
+        <div class="grid2">
+          <label>Page snapshot after an action, max characters <span class="muted small tokest" data-for="action_snap_max"></span>
+            <input type="number" name="action_snap_max" min="1000" max="200000" step="1000" dir="ltr" placeholder="20000"></label>
+          <label>browser_snapshot, max characters <span class="muted small tokest" data-for="full_snap_max"></span>
+            <input type="number" name="full_snap_max" min="1000" max="400000" step="1000" dir="ltr" placeholder="40000"></label>
+          <label>After an action, send only the changed lines when at most this % of the page changed (-1 = always the whole page)
+            <input type="number" name="diff_max_pct" min="-1" max="100" step="5" dir="ltr" placeholder="60"></label>
+        </div>
+        <p class="muted small">Older page snapshots are replaced in each request by a one-line stub; how many stay whole is in Settings &gt; Context. Screenshots are only attached when the agent asks for one, unless you pick “After every browser action”.</p>
         <label>Release PC tabs after task ends (minutes; 0 = never)
           <input type="number" name="release_after_min" min="0" max="1440" step="1" dir="ltr" style="max-width:8em">
           <span class="muted small">When a task that used your PC's Chrome has ended and no browser call came for this long, sark detaches from its tabs, so Chrome's “sark started debugging this browser” bar goes away. The tabs stay in the sark group; the next browser call takes them back.</span>

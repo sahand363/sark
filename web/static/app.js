@@ -40,7 +40,9 @@ function h(tag, attrs = {}, ...kids) {
   return el;
 }
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const money = v => "$" + (v || 0).toFixed(v >= 1 ? 2 : 4);
+// costOpts: how costs are shown (Settings > General: Toman, USD, both, or tokens only).
+const costOpts = () => ({ rate: S.fxRate || 0, priced: S.priced, display: (S.settings && S.settings.cost_display) || "toman" });
+const money = v => sarkCost.money(v || 0, costOpts());
 const fmtN = n => (n || 0).toLocaleString("en-US");
 const show = (el, on = true) => el.classList.toggle("hidden", !on);
 
@@ -354,8 +356,38 @@ function fmtTok(n) {
 function updateCost(total) {
   if (S.chat) S.chat.cost = total;
   updateTokens();
-  $("#chatCost").textContent = money(total) + (S.priced === false ? " (unpriced model)" : "");
+  const m = money(total);
+  $("#chatCost").textContent = m ? m + (S.priced === false ? " (unpriced model)" : "") : "";
+  show($("#chatCost"), !!m);
 }
+// The header chips open a breakdown of the chat's totals by kind of request.
+async function openUsage() {
+  if (!S.chat) return;
+  const body = $("#inspBody");
+  body.replaceChildren(h("p", { class: "muted", text: "Loading…" }));
+  $("#inspTitle") && ($("#inspTitle").textContent = "Usage of this chat");
+  show($("#inspector"), true);
+  let u;
+  try { u = await api("GET", `/api/chats/${S.chat.id}/usage`); } catch (e) { body.replaceChildren(h("p", { class: "err-text", text: e.message })); return; }
+  const cur = costOpts().display !== "tokens";
+  const row = (label, c, cls) => h("tr", { class: cls || "" }, h("td", { text: label }), h("td", { class: "num", text: c.requests == null ? "" : fmtN(c.requests) }),
+    h("td", { class: "num", text: fmtN(c.input) }), h("td", { class: "num", text: fmtN(c.output) }), h("td", { class: "num", text: c.cached ? fmtN(c.cached) : "" }),
+    cur ? h("td", { class: "num", text: money(c.cost) }) : null);
+  const cats = u.categories.filter(c => c.requests || c.input || c.output || c.cost);
+  body.replaceChildren(
+    h("table", { class: "ctx-table", dir: "ltr" },
+      h("thead", {}, h("tr", {}, h("th", { text: "Kind" }), h("th", { text: "Requests" }), h("th", { text: "In" }), h("th", { text: "Out" }), h("th", { text: "Cached" }), cur ? h("th", { text: "Cost" }) : null)),
+      h("tbody", {}, ...cats.map(c => row(c.label, c)), row("Total (header)", u.total, "total"))),
+    h("p", { class: "muted small", text: "Each reply's line is the sum of every request of its turn (tool steps and nudges included). Background requests are listed below; together they add up to the header." }),
+    h("h3", { text: `Background requests (${u.background.length})` }),
+    u.background.length ? h("table", { class: "ctx-table", dir: "ltr" },
+      h("thead", {}, h("tr", {}, h("th", { text: "Kind" }), h("th", { text: "When" }), h("th", { text: "In" }), h("th", { text: "Out" }), cur ? h("th", { text: "Cost" }) : null)),
+      h("tbody", {}, ...u.background.map(b => h("tr", {}, h("td", { text: b.kind === "memory" ? "Memory review" : b.kind === "summary" ? "Summary" : b.kind }),
+        h("td", { text: new Date(b.created * 1000).toLocaleString() }), h("td", { class: "num", text: fmtN(b.input) }), h("td", { class: "num", text: fmtN(b.output) }),
+        cur ? h("td", { class: "num", text: money(b.cost) }) : null)))) : h("p", { class: "muted small", text: "None yet." }));
+}
+$("#chatTokens").addEventListener("click", openUsage);
+$("#chatCost").addEventListener("click", openUsage);
 function setState(st) {
   const b = $("#chatState");
   b.textContent = st || "idle";
@@ -509,7 +541,10 @@ async function msgGo(n) {
   n = Math.max(1, Math.min(S.mp.pages, n | 0));
   while (S.mpLo > n) { if (!(await msgLoadOlder())) break; }
   const el = $(`#messages > [data-pg="${n}"]`);
-  if (el) { el.scrollIntoView({ block: "start" }); $("#messages").scrollTop -= 48; }
+  if (el) { // leave room for the sticky page pill so it never covers the first bubble
+    const box = $("#messages"), pill = $("#messages > .msg-pager");
+    box.scrollTop += el.getBoundingClientRect().top - box.getBoundingClientRect().top - (pill ? pill.offsetHeight + 24 : 16);
+  }
   renderMsgPager();
 }
 $("#messages").addEventListener("scroll", () => {
@@ -538,6 +573,10 @@ function toolBlock(tc) {
 }
 function appendMessage(sm, into) {
   const m = sm.msg, box = into || $("#messages");
+  if (m.role === "user" && m.nudge) {
+    box.append(h("details", { class: "nudge-note muted small" }, h("summary", { text: `↻ sark nudged the model to continue (hidden message, ≈ ${fmtN(Math.round((m.content || "").length / 4))} tokens)` }), h("div", { dir: "ltr", text: m.content })));
+    return;
+  }
   if (m.role === "user") {
     let text = m.content || "", note = null;
     const END = "[/Editor changes]";
@@ -567,9 +606,11 @@ function appendMessage(sm, into) {
     if (S.streamEl && !into) { S.streamEl.closest(".msg").remove(); S.streamEl = null; S.streamText = ""; }
     const body = h("div", { class: "body", dir: "auto" });
     body.innerHTML = md(m.content || ""); fixDir(body);
-    const wrap = h("div", { class: "msg assistant" + ((m.content || "").trim() ? "" : " steps-only") }, body);
+    const wrap = h("div", { class: "msg assistant" + ((m.content || "").trim() ? "" : " steps-only"), "data-id": sm.id }, body);
     (m.tool_calls || []).forEach(tc => wrap.append(toolBlock(tc)));
-    if (sm.input_tokens || sm.output_tokens || sm.cost) wrap.append(costButton(sm));
+    // one line per turn (the sum of all its requests) on its last message;
+    // messages from before v0.4.3 keep their own line
+    if (sm.turn_usage || (!sm.in_turn && !sm.live && (sm.input_tokens || sm.output_tokens || sm.cost))) wrap.append(costButton(sm));
     box.append(wrap);
   } else if (m.role === "tool") {
     const el = S.toolEls[m.tool_call_id];
@@ -669,7 +710,7 @@ function updateBanner() {
   const b = $("#banner"), c = S.chat;
   if (!c) return show(b, false);
   let t = "";
-  if (c.state === "capped" || (c.cost_cap > 0 && c.cost >= c.cost_cap)) t = `Cost cap reached (${money(c.cost)} of ${money(c.cost_cap)}). Raise the cap above, then Resume.`;
+  if (c.state === "capped" || (c.cost_cap > 0 && c.cost >= c.cost_cap)) t = `Cost cap reached (${sarkCost.usd(c.cost)} of ${sarkCost.usd(c.cost_cap)}). Raise the cap above, then Resume.`;
   else if (c.state === "paused") t = "Paused. You can switch the model, then Resume to continue the same conversation.";
   b.textContent = t; show(b, !!t && !S.running);
 }
@@ -701,7 +742,19 @@ function handleEvent(e) {
         break;
       }
       rendered.add(e.data.id);
-      appendMessage(e.data); break;
+      appendMessage({ ...e.data, live: true }); break;
+    case "turn_usage": {
+      const prev = S.turnAnchor && S.turnAnchor[e.data.turn];
+      if (prev) { const old = $(`#messages .msg.assistant[data-id="${prev.id}"] > .msg-cost`); if (old) old.remove(); }
+      const el = $(`#messages .msg.assistant[data-id="${e.data.msg_id}"]`);
+      if (el) {
+        const sm = { id: e.data.msg_id, chat_id: S.chat && S.chat.id, turn_usage: e.data.usage };
+        const old = $(":scope > .msg-cost", el); if (old) old.remove();
+        el.append(costButton(sm));
+        (S.turnAnchor = S.turnAnchor || {})[e.data.turn] = sm;
+      }
+      break;
+    }
     case "queued":
       if (!document.getElementById("q-" + e.data.id)) {
         $("#messages").append(h("div", { class: "msg user queued", id: "q-" + e.data.id, title: "Queued: the agent reads this before its next step" },
@@ -843,9 +896,37 @@ async function fetchTracePage(params) {
   const q = traceQuery(); if (!q) return null;
   return api("GET", `/api/traces?${q}&size=${TRACE_SIZE}&${params}`);
 }
-function tracePageInfo(p) { T.pages = p.pages; T.total = p.total; T.lastId = Math.max(T.lastId, p.last_id || 0); }
+function tracePageInfo(p) {
+  T.pages = p.pages; T.total = p.total; T.lastId = Math.max(T.lastId, p.last_id || 0);
+  if (p.totals) { T.totals = p.totals; renderTraceTotals(); }
+}
+// traceUsage reads tokens and cost from a record (model requests, summary,
+// memory review) and the size of a tool result.
+function traceUsage(t) {
+  const d = t.data || {};
+  const u = d.usage || (d.body && d.body.usage) || null;
+  if (!u) return null;
+  return { in: u.in ?? u.input_tokens ?? 0, out: u.out ?? u.output_tokens ?? 0, cached: u.cached ?? u.cache_read ?? 0, cost: d.cost || 0 };
+}
+function renderTraceTotals() {
+  const el = $("#traceTotals"); if (!el) return;
+  const t = T.totals || {};
+  const m = money(t.cost || 0);
+  el.textContent = `Total: in ${fmtN(t.input)} · out ${fmtN(t.output)}${m ? " · " + m : ""}`;
+}
+function pageSubtotal(items) {
+  let i = 0, o = 0, c = 0, cost = 0, tool = 0, n = 0;
+  for (const t of items) {
+    const u = traceUsage(t);
+    if (u) { n++; i += u.in; o += u.out; c += u.cached; cost += u.cost; }
+    if (t.kind === "tool_result") tool += (t.data && t.data.tokens_est) || Math.round(((t.data && t.data.output) || "").length / 4);
+  }
+  const m = money(cost);
+  return `This page: ${n} model call${n === 1 ? "" : "s"} · in ${fmtN(i)} · out ${fmtN(o)}${c ? " · " + fmtN(c) + " cached" : ""}${m ? " · " + m : ""} · tool results ≈ ${fmtN(tool)} tokens`;
+}
 function traceBlock(p) {
   const blk = h("div", { class: "tpage", "data-page": p.page });
+  blk.append(h("div", { class: "tsub muted small", dir: "ltr", text: pageSubtotal(p.items) }));
   p.items.forEach((t, i) => blk.append(traceItem(t, (p.page - 1) * p.size + i + 1)));
   return blk;
 }
@@ -954,7 +1035,10 @@ function traceItem(t, num) {
   const d = t.data || {};
   if (t.kind === "tool_call" || t.kind === "tool_result") label = d.name || "";
   if (t.kind === "request") label = (d.model || "") + " · " + ((d.messages || d.contents || []).length) + " msgs";
-  if (t.kind === "response" && d.body && d.body.usage) label = `in ${fmtN(d.body.usage.input_tokens)} / out ${fmtN(d.body.usage.output_tokens)}` + (d.body.usage.cache_read ? ` · ${fmtN(d.body.usage.cache_read)} cached` : "") + (d.error ? " · error" : "");
+  const u = traceUsage(t);
+  if (u) { const m = money(u.cost); label = (label ? label + " · " : "") + `in ${fmtN(u.in)} / out ${fmtN(u.out)}` + (u.cached ? ` · ${fmtN(u.cached)} cached` : "") + (m && u.cost ? " · " + m : "") + (d.error ? " · error" : ""); }
+  if (t.kind === "tool_result") label += ` · ≈ ${fmtN(d.tokens_est || Math.round((d.output || "").length / 4))} tokens`;
+  if (t.kind === "nudge") label = `≈ ${fmtN(d.tokens_est || 0)} tokens · ${d.count}/${d.max}`;
   if (d.truncated_raw) label = "cut (Settings > General: Behind the scenes record size)";
   const pre = h("pre");
   const el = h("details", { class: "tr", "data-id": t.id },
@@ -987,6 +1071,8 @@ function addTrace(t) {
     while (traceBlocks().length > TRACE_KEEP) { const f = traceBlocks()[0], hgt = f.offsetHeight + 8; f.remove(); T.lo++; if (!atBottom) list.scrollTop -= hgt; }
   }
   blk.append(traceItem(t, T.total));
+  const u = traceUsage(t);
+  if (u && T.totals) { T.totals.input += u.in; T.totals.output += u.out; T.totals.cost += u.cost; renderTraceTotals(); }
   if (atBottom) list.scrollTop = list.scrollHeight; // follow new items only when already at the bottom
   renderTracePager();
 }
@@ -1002,7 +1088,8 @@ async function openSettings() {
   await loadAll();
   show($("#settings"), true);
   const s = S.settings, f = $("#generalForm");
-  for (const k of ["approval_mode", "remote_approval_mode", "agent_style", "summarize_level", "default_cost_cap", "shell_timeout_sec", "max_steps", "max_output_tokens", "custom_instructions"]) f[k].value = s[k] ?? "";
+  f.cost_display.value = s.cost_display || "toman";
+  for (const k of ["approval_mode", "remote_approval_mode", "agent_style", "default_cost_cap", "shell_timeout_sec", "max_steps", "max_output_tokens", "custom_instructions"]) f[k].value = s[k] ?? "";
   f.show_msg_cost.checked = !s.hide_msg_cost;
   f.trace_max_kb.value = String(s.trace_max_kb || 0);
   if (f.trace_max_kb.selectedIndex < 0) { f.trace_max_kb.append(h("option", { value: s.trace_max_kb, text: s.trace_max_kb + " KB" })); f.trace_max_kb.value = String(s.trace_max_kb); }
@@ -1053,7 +1140,7 @@ $("#generalForm").addEventListener("submit", async e => {
   const f = e.target;
   const body = { ...S.settings,
     approval_mode: f.approval_mode.value, remote_approval_mode: f.remote_approval_mode.value,
-    agent_style: f.agent_style.value, summarize_level: f.summarize_level.value, context_budget: +f.context_budget.value,
+    agent_style: f.agent_style.value, cost_display: f.cost_display.value, summarize_level: S.settings.summarize_level || "", context_budget: +f.context_budget.value,
     default_cost_cap: +f.default_cost_cap.value, shell_timeout_sec: +f.shell_timeout_sec.value,
     max_steps: +f.max_steps.value, max_output_tokens: +f.max_output_tokens.value,
     default_provider_id: +f.default_provider_id.value, default_model: f.default_model.value === OTHER ? "" : f.default_model.value,
@@ -1986,6 +2073,11 @@ async function renderPersona() {
   f.voice_provider_id.value = String(c.voice_provider_id || 0);
   f.tts_provider_id.replaceChildren(h("option", { value: "0", text: "— off —" }), ...S.providers.map(p => h("option", { value: p.id, text: `${p.name} (${p.kind})` })));
   f.tts_provider_id.value = String(c.tts_provider_id || 0);
+  for (const k of PB_NUMS) f[k].value = c[k] || "";
+  f.suggest_model.value = c.suggest_model || ""; f.suggest_from_samples.checked = !!c.suggest_from_samples;
+  f.suggest_provider_id.replaceChildren(h("option", { value: "0", text: "— the bot's provider —" }), ...S.providers.map(p => h("option", { value: p.id, text: `${p.name} (${p.kind})` })));
+  f.suggest_provider_id.value = String(c.suggest_provider_id || 0);
+  tokEst(f); pbSuggestions(); pbPreview();
   $("#pbStickerInfo").replaceChildren(
     `It learns stickers you send it from your own chat (marked “This is me”): ${r.stickers} so far. `,
     r.stickers ? h("a", { href: "#", onclick: async e => { e.preventDefault(); if (!confirm("Forget the learned stickers?")) return; await api("POST", "/api/persona/stickers/clear", {}); renderPersona(); } }, "Forget them") : "");
@@ -2001,7 +2093,64 @@ async function pbModels(current) {
   fillModelSelect(f.model, [], current, "Loading models…");
   fillModelSelect(f.model, await providerModelList(pid), current, "— provider's default model —");
 }
-function pbCount() { const n = $("#pbForm").samples.value.length; $("#pbSampleCount").textContent = n ? `(${n.toLocaleString()} characters${n > 40000 ? "; only the last 40,000 are used" : ""})` : ""; }
+const PB_NUMS = ["public_max_chars", "private_max_chars", "own_max_chars", "history_msgs", "max_out_tokens", "suggest_max_chars", "suggest_every"];
+function pbCount() {
+  const f = $("#pbForm"), n = f.samples.value.length, cap = +f.private_max_chars.value || 12000;
+  $("#pbSampleCount").textContent = n ? `(${n.toLocaleString()} characters${n > cap ? `; only the last ${cap.toLocaleString()} are sent (cap below)` : ""})` : "";
+}
+// pbConfig reads the persona form as the config the server takes.
+function pbConfig() {
+  const f = $("#pbForm");
+  const c = { enabled: f.enabled.checked, web_search: f.web_search.checked, provider_id: +f.provider_id.value,
+    model: f.model.value === OTHER ? "" : f.model.value, owner_name: f.owner_name.value.trim(), persona: f.persona.value,
+    samples: f.samples.value, public_samples: f.public_samples.value, samples_public: f.samples_public.checked,
+    notice: f.notice.value, limit_text: f.limit_text.value,
+    daily_messages: +f.daily_messages.value, daily_cost: +f.daily_cost.value, total_cost: +f.total_cost.value,
+    voice_provider_id: +f.voice_provider_id.value, voice_model: f.voice_model.value.trim(), voice_off_text: f.voice_off_text.value,
+    stickers: f.stickers.checked, effort: f.effort.value, sticker_sets: f.sticker_sets.value.trim(),
+    tts_provider_id: +f.tts_provider_id.value, tts_model: f.tts_model.value.trim(), tts_voice: f.tts_voice.value.trim(),
+    suggest_provider_id: +f.suggest_provider_id.value, suggest_model: f.suggest_model.value.trim(), suggest_from_samples: f.suggest_from_samples.checked };
+  for (const k of PB_NUMS) c[k] = Math.round(+f[k].value) || 0;
+  return c;
+}
+let pbPrevTimer = 0;
+async function pbPreview() {
+  const box = $("#pbPreview");
+  let sides;
+  try { sides = await api("POST", "/api/persona/preview", { config: pbConfig() }); } catch (e) { box.textContent = e.message; return; }
+  const f = $("#pbForm");
+  const own = sides.find(x => x.who.startsWith("You"));
+  if (own) $("#pbHistEst").textContent = `(now ≈ ${fmtN(own.history.tokens)} tokens for you)`;
+  box.replaceChildren(...sides.map(sd => {
+    const parts = [...sd.sections, sd.history].map(p => ({ ...p, label: p.label + (p.cap && p.full > p.cap ? ` — newest ${fmtN(p.cap)} of ${fmtN(p.full)} chars` : "") }));
+    if (sd.tools_tokens) parts.push({ key: "tools", label: "Web tools (definitions)", tokens: sd.tools_tokens, text: "" });
+    return h("details", { class: "ctx-part pb-side" },
+      h("summary", {}, h("span", { class: "ctx-label", text: sd.who }), h("span", { class: "ctx-tok", dir: "ltr", text: `≈ ${fmtN(sd.total)} tokens in + up to ${fmtN(sd.max_out)} out` })),
+      partsBar(parts), ...parts.map(p => partBlock(p)),
+      h("details", { class: "ctx-part" }, h("summary", {}, h("span", { class: "ctx-label", text: "Full system prompt as sent" })), h("pre", { class: "ctx-text", dir: "auto", text: sd.sections.map(x => x.text).join("") })));
+  }));
+}
+async function pbSuggestions(r) {
+  const box = $("#pbSuggestions");
+  try { r = r || await api("GET", "/api/persona/suggestions"); } catch (e) { box.textContent = e.message; return; }
+  const run = r.last_run || {};
+  $("#pbSuggestMsg").textContent = run.at ? `Last run: ${run.model}, sent ${fmtN(run.sent_chars)} chars (≈ ${fmtN(run.est_tokens)} tokens), used ${fmtN(run.tokens_in)} in / ${fmtN(run.tokens_out)} out, $${(run.cost || 0).toFixed(4)} · ${run.proposed} proposed, ${run.rejected} dropped` : "";
+  const decide = async (id, keep) => {
+    try { const nr = await api("POST", `/api/persona/suggestions/${id}`, { keep }); if (keep) { const c = await api("GET", "/api/persona"); $("#pbForm").public_samples.value = c.config.public_samples || ""; } pbSuggestions(nr); pbPreview(); }
+    catch (e) { $("#pbSuggestMsg").textContent = e.message; }
+  };
+  box.replaceChildren(...(r.suggestions || []).map(sg => h("div", { class: "mem pb-sugg" },
+    h("div", { style: "flex:1;min-width:0" }, h("div", { dir: "auto", text: sg.line }), h("div", { class: "muted small", dir: "auto", text: "from: " + sg.source })),
+    h("button", { type: "button", text: "Keep", onclick: () => decide(sg.id, true) }),
+    h("button", { type: "button", class: "ghost", text: "Discard", onclick: () => decide(sg.id, false) }))));
+}
+$("#btnPbSuggest").addEventListener("click", async () => {
+  const m = $("#pbSuggestMsg"); m.textContent = "Asking the model…";
+  try { await api("PUT", "/api/persona", { config: pbConfig() }); pbSuggestions(await api("POST", "/api/persona/suggest", {})); }
+  catch (e) { m.textContent = "✗ " + e.message; }
+});
+$("#pbForm").addEventListener("input", e => { tokEst(e.currentTarget); pbCount(); clearTimeout(pbPrevTimer); pbPrevTimer = setTimeout(pbPreview, 400); });
+$("#pbForm").addEventListener("change", () => { clearTimeout(pbPrevTimer); pbPrevTimer = setTimeout(pbPreview, 400); });
 $("#pbForm").samples.addEventListener("input", pbCount);
 $("#pbForm").provider_id.addEventListener("change", () => pbModels(""));
 $("#pbForm").model.addEventListener("change", e => pickedModel(e.target));
@@ -2017,15 +2166,7 @@ $("#pbSampleFile").addEventListener("change", async e => {
 });
 $("#pbForm").addEventListener("submit", async e => {
   e.preventDefault();
-  const f = e.target;
-  const config = { enabled: f.enabled.checked, web_search: f.web_search.checked, provider_id: +f.provider_id.value,
-    model: f.model.value === OTHER ? "" : f.model.value, owner_name: f.owner_name.value.trim(), persona: f.persona.value,
-    samples: f.samples.value, public_samples: f.public_samples.value, samples_public: f.samples_public.checked,
-    notice: f.notice.value, limit_text: f.limit_text.value,
-    daily_messages: +f.daily_messages.value, daily_cost: +f.daily_cost.value, total_cost: +f.total_cost.value,
-    voice_provider_id: +f.voice_provider_id.value, voice_model: f.voice_model.value.trim(), voice_off_text: f.voice_off_text.value,
-    stickers: f.stickers.checked, effort: f.effort.value, sticker_sets: f.sticker_sets.value.trim(),
-    tts_provider_id: +f.tts_provider_id.value, tts_model: f.tts_model.value.trim(), tts_voice: f.tts_voice.value.trim() };
+  const config = pbConfig();
   try { await api("PUT", "/api/persona", { config }); $("#pbMsg").textContent = "Saved."; renderPersona(); }
   catch (err) { $("#pbMsg").textContent = err.message; }
 });
@@ -2049,7 +2190,7 @@ async function renderPersonaUsers() {
     ...us.map(u => h("div", { class: "mem pb-user", onclick: () => openPersonaUser(u) },
     h("div", { style: "flex:1;min-width:0" },
       h("strong", { text: (u.name || "(no name)") + (u.is_owner ? " · me" : "") + (u.blocked ? " · blocked" : "") }),
-      h("span", { class: "muted small", text: (u.username ? " @" + u.username : "") + ` · ${u.messages} messages · ${fmtTok(u.tokens_in + u.tokens_out)} tokens · $${u.cost.toFixed(3)} · ` + new Date(u.last_seen * 1000).toLocaleString() }),
+      h("span", { class: "muted small", text: (u.username ? " @" + u.username : "") + ` · ${u.messages} messages · ${fmtTok(u.tokens_in + u.tokens_out)} tokens (≈ ${fmtTok(Math.round((u.tokens_in + u.tokens_out) / Math.max(u.messages, 1)))}/message; last reply ${fmtTok(u.last_in || 0)} in, ${fmtTok(u.last_out || 0)} out) · $${u.cost.toFixed(3)} · ` + new Date(u.last_seen * 1000).toLocaleString() }),
       h("div", { class: "muted small", dir: "auto", text: u.last_text })))));
 }
 async function openPersonaUser(u) {
@@ -2204,6 +2345,8 @@ async function renderBrowserPrefs() {
   f.screenshots.value = p.screenshots;
   f.ask_password.checked = !!p.ask_password;
   f.release_after_min.value = p.release_after_min == null ? 2 : p.release_after_min;
+  for (const k of ["action_snap_max", "full_snap_max", "diff_max_pct"]) f[k].value = p[k] || "";
+  tokEst(f);
   f.deny.value = (p.deny || []).join("\n");
 }
 async function renderBrowserTab() {
@@ -2226,10 +2369,21 @@ $("#bpForm").addEventListener("submit", async e => {
   try {
     await api("PUT", "/api/browser/prefs", { default: f.default.value, screenshots: f.screenshots.value, ask_password: f.ask_password.checked,
       release_after_min: f.release_after_min.value === "" ? 2 : Math.max(0, Math.round(+f.release_after_min.value || 0)),
-      deny: f.deny.value.split(/[\s,]+/).map(x => x.trim()).filter(Boolean) });
+      deny: f.deny.value.split(/[\s,]+/).map(x => x.trim()).filter(Boolean),
+      action_snap_max: Math.round(+f.action_snap_max.value) || 0, full_snap_max: Math.round(+f.full_snap_max.value) || 0, diff_max_pct: Math.round(+f.diff_max_pct.value) || 0 });
     msg.textContent = "Saved."; renderBrowserPrefs();
   } catch (err) { msg.textContent = "✗ " + err.message; }
 });
+// tokEst fills each "≈ N tokens" span of a form from its characters input.
+function tokEst(f) {
+  for (const sp of $$(".tokest[data-for]", f)) {
+    const inp = f.querySelector(`[name="${sp.dataset.for}"]`);
+    if (!inp) continue;
+    const v = +inp.value || +inp.placeholder || 0;
+    sp.textContent = v > 0 ? `(≈ ${fmtN(estTok(v))} tokens max)` : v < 0 ? "(none sent)" : "";
+  }
+}
+$("#bpForm").addEventListener("input", e => tokEst(e.currentTarget));
 $("#btnBpResetDeny").addEventListener("click", () => { if (S.defaultDeny) $("#bpForm").deny.value = S.defaultDeny.join("\n"); });
 
 // ---------- desktop: Online server (node mode) ----------
@@ -2335,7 +2489,7 @@ function hideKeyNotes(t) { return t.replace(/<keynotes>[\s\S]*?(<\/keynotes>|$)/
 function costButton(sm) {
   return h("button", { type: "button", class: "msg-cost", dir: "ltr",
     title: (sm.model ? sm.model + " · " : "") + "Click to see exactly what was sent to the model",
-    text: sarkCost.costLine(sm, { rate: S.fxRate || 0, priced: S.priced }), onclick: () => openInspector(sm) });
+    text: sarkCost.costLine(sm, costOpts()), onclick: () => openInspector(sm) });
 }
 const tokN = n => fmtN(n) + " tok";
 function partBlock(p, open) {
@@ -2346,18 +2500,19 @@ function partBlock(p, open) {
 }
 function partsBar(parts, total) {
   const colors = { core: "#6b8afd", tool_notes: "#8f7cf6", tools: "#f59e0b", memories: "#ec4899", keynotes: "#14b8a6", custom: "#0ea5e9", project: "#22c55e",
-    agents_md: "#84cc16", summary: "#a855f7", history: "#64748b", tool_results: "#ef4444", message: "#111827", images: "#f97316", draft: "#9ca3af" };
+    agents_md: "#84cc16", nudge: "#eab308", rules: "#6b8afd", persona: "#22c55e", public: "#0ea5e9", private: "#ec4899", own: "#f59e0b", chat: "#14b8a6", stickers: "#f97316", summary: "#a855f7", history: "#64748b", tool_results: "#ef4444", message: "#111827", images: "#f97316", draft: "#9ca3af" };
   return h("div", { class: "ctx-bar", dir: "ltr" }, ...parts.filter(p => p.tokens > 0).map(p =>
     h("span", { title: `${p.label}: ${fmtN(p.tokens)} tokens`, style: `flex:${p.tokens};background:${colors[p.key] || "#999"}` })));
 }
 async function openInspector(sm) {
   const body = $("#inspBody");
+  $("#inspTitle").textContent = "What was sent";
   body.replaceChildren(h("p", { class: "muted", text: "Loading…" }));
   show($("#inspector"), true);
   let rec;
   try { rec = await api("GET", `/api/chats/${sm.chat_id}/inspect/${sm.id}`); } catch (e) {
     body.replaceChildren(h("p", { class: "muted", text: "No record for this reply (older than v0.4.1, or more than 200 requests ago)." }),
-      h("p", { class: "msg-cost static", dir: "ltr", text: sarkCost.costLine(sm, { rate: S.fxRate || 0, priced: S.priced }) }),
+      h("p", { class: "msg-cost static", dir: "ltr", text: sarkCost.costLine(sm, costOpts()) }),
       h("div", { class: "row" }, h("button", { type: "button", class: "insp-bts", text: "⟨/⟩ Behind the scenes of this reply", onclick: () => { show($("#inspector"), false); openTraceForMessage(sm); } })));
     return;
   }
@@ -2368,7 +2523,7 @@ async function openInspector(sm) {
     ["Input (provider)", fmtN(d.input_tokens) + " tokens" + (d.cache_read ? ` (${fmtN(d.cache_read)} cached)` : "")],
     ["Input (estimate of the parts)", fmtN(d.est_total) + " tokens"],
     ["Output", fmtN(d.output_tokens) + " tokens"],
-    ["Cost", d.cost ? sarkCost.usd(d.cost) + (S.fxRate ? " · " + sarkCost.toman(d.cost, S.fxRate) : "") : d.priced === false ? "unknown (no price for this model)" : "$0"],
+    ["Cost", d.cost ? sarkCost.usd(d.cost) + (S.fxRate ? " · " + sarkCost.toman(d.cost, S.fxRate) : "") + " (this request only)" : d.priced === false ? "unknown (no price for this model)" : "$0"],
   ];
   body.replaceChildren(
     h("div", { class: "ctx-sum" }, ...rows.map(([k, v]) => h("div", { class: "hi-row" }, h("span", { class: "muted", text: k }), h("b", { dir: "ltr", text: v })))),
@@ -2390,28 +2545,45 @@ const CTX_FIELDS = [
   ["sticky_tools", "Tool groups loaded on demand", [["on", "Stay loaded for this chat (default)"], ["off", "Only for the current task"]]],
   ["memories", "Memories", [["relevant", "Only notes related to my message (default)"], ["all", "All notes"], ["off", "None"]]],
   ["history", "History", [["lean", "Lean — key notes + last few exchanges (default)"], ["full", "Full, summarized when it gets long"]]],
-  ["summarize", "Summary strength (full history)", [["light", "Light (at 85% of the budget)"], ["medium", "Medium (at 70%)"], ["aggressive", "Deep (at 55%)"], ["off", "Off"]]],
-  ["budget", "Context budget per request", [["16000", "16k tokens"], ["32000", "32k tokens (default when the model allows more)"], ["64000", "64k tokens"], ["128000", "128k tokens"], ["-1", "The model's whole window"]]],
   ["core", "System prompt", [["full", "Full (default)"], ["compact", "Compact — for small models"]]],
   ["custom_instr", "Custom instructions (Settings > General)", [["on", "Send (default)"], ["off", "Don't send"]]],
   ["project_instr", "Project instructions", [["on", "Send (default)"], ["off", "Don't send"]]],
   ["agents_md", "AGENTS.md of the working folder", [["on", "Send (default)"], ["off", "Don't send"]]],
 ];
+// Numeric context settings: [key, label, built-in default, unit, global only].
+// unit "chars" shows its token estimate; -1 has the meaning in the label.
+const CTX_NUMS = [
+  ["budget", "Context budget per request, tokens (-1 = the model's whole window)", 32000, "tokens"],
+  ["summarize_at", "Summarize older messages when a request reaches N tokens (-1 = never)", 24000, "tokens"],
+  ["lean_keep", "Earlier exchanges kept word for word (lean history)", 2, "count"],
+  ["memory_top_n", "Related memory notes sent (relevant)", 5, "count"],
+  ["tool_output_max", "Largest tool result, characters", 30000, "chars"],
+  ["clip_keep", "Newest tool results sent whole (default 4 lean / 8 full)", 0, "count"],
+  ["clip_chars", "Older tool results cut to N characters (default 800 lean / 2000 full)", 0, "chars"],
+  ["keep_snapshots", "Browser page snapshots sent whole (older ones become a one-line stub)", 1, "count"],
+  ["mem_user_chars", "Memory review: characters per message of yours", 4000, "chars", true],
+  ["mem_agent_chars", "Memory review: characters per agent reply", 300, "chars", true],
+  ["mem_max_out", "Memory review: max output tokens", 1500, "tokens", true],
+  ["summary_max_out", "Summary: max output tokens", 4096, "tokens", true],
+];
+const estTok = chars => Math.round(chars / 4);
 // ctxDefault is what an inherited field means: the Settings > Context value
 // (for a chat) or the built-in default.
 function ctxDefault(k, forChat) {
   const g = (forChat && S.settings && S.settings.context) || {};
   const f = CTX_FIELDS.find(x => x[0] === k);
   let v = g[k] != null && g[k] !== "" && g[k] !== 0 ? String(g[k]) : null;
-  if (v == null) {
-    if (k === "summarize") v = (S.settings && S.settings.summarize_level) || "medium";
-    else if (k === "budget") v = String((S.settings && S.settings.context_budget) || 32000);
-    else v = f[2][0][0];
-  }
+  if (v == null) v = f[2][0][0];
   const o = f[2].find(x => x[0] === v);
   return (o ? o[1] : v).replace(/ \(default.*?\)/, "").replace(/ — .*/, "");
 }
-function ctxForm(prefs, forChat, groups) {
+function numDefault(k, forChat) {
+  const g = (forChat && S.settings && S.settings.context) || {};
+  if (g[k]) return g[k];
+  if (k === "budget" && S.settings && S.settings.context_budget) return S.settings.context_budget;
+  return CTX_NUMS.find(x => x[0] === k)[2];
+}
+function ctxForm(prefs, forChat, groups, onChange) {
   const box = h("div", { class: "ctx-form grid2" });
   const els = {};
   for (const [k, label, opts] of CTX_FIELDS) {
@@ -2421,9 +2593,17 @@ function ctxForm(prefs, forChat, groups) {
     els[k] = sel;
     box.append(h("label", {}, label, sel));
   }
-  const topN = h("input", { type: "number", min: "0", max: "50", name: "memory_top_n", placeholder: "5", value: prefs.memory_top_n || "" });
-  const keep = h("input", { type: "number", min: "0", max: "50", name: "lean_keep", placeholder: "2", value: prefs.lean_keep || "" });
-  box.append(h("label", {}, "How many related notes (relevant)", topN), h("label", {}, "Earlier exchanges kept (lean)", keep));
+  const nums = {};
+  for (const [k, label, , unit, globalOnly] of CTX_NUMS) {
+    if (globalOnly && forChat) continue;
+    const d = numDefault(k, forChat);
+    const inp = h("input", { type: "number", name: k, dir: "ltr", step: unit === "count" ? "1" : "100", placeholder: d ? String(d) : "auto", value: prefs[k] || "" });
+    const est = h("span", { class: "muted small tokest" });
+    const upd = () => { const v = +inp.value || +d || 0; est.textContent = unit === "chars" && v > 0 ? `≈ ${fmtN(estTok(v))} tokens max` : ""; };
+    inp.addEventListener("input", () => { upd(); onChange && onChange(); }); upd();
+    nums[k] = inp;
+    box.append(h("label", {}, label, " ", est, inp));
+  }
   const gbox = h("div", { class: "ctx-groups" }, ...(groups || CTX_GROUPS).map(g => {
     const name = typeof g === "string" ? g : g.name;
     const cb = h("input", { type: "checkbox", value: name });
@@ -2433,24 +2613,58 @@ function ctxForm(prefs, forChat, groups) {
   const gwrap = h("div", { class: "ctx-groups-wrap" }, h("span", { class: "muted small", text: "Tool groups to send:" }), gbox);
   const syncG = () => show(gwrap, els.tools.value === "groups");
   els.tools.addEventListener("change", syncG); syncG();
+  if (onChange) { box.addEventListener("change", onChange); gbox.addEventListener("change", onChange); }
   const wrap = h("div", {}, box, gwrap);
   wrap.read = () => {
     const o = {};
-    for (const [k] of CTX_FIELDS) { const v = els[k].value; if (v !== "") o[k] = k === "budget" ? +v : v; }
-    if (+topN.value) o.memory_top_n = +topN.value;
-    if (+keep.value) o.lean_keep = +keep.value;
+    for (const [k] of CTX_FIELDS) { const v = els[k].value; if (v !== "") o[k] = v; }
+    for (const k in nums) { const v = Math.round(+nums[k].value); if (v) o[k] = v; }
     if (o.tools === "groups") o.tool_groups = $$("input:checked", gbox).map(x => x.value);
     return o;
   };
   return wrap;
 }
 function renderCtxDefaults() {
-  const f = ctxForm(S.settings.context || {}, false);
+  let timer = 0;
+  const f = ctxForm(S.settings.context || {}, false, null, () => { clearTimeout(timer); timer = setTimeout(ctxDefaultTable, 300); });
   $("#ctxDefaults").replaceChildren(f);
+  const nz = S.settings.nudge || {}, nb = $("#nudgeBox");
+  nb.querySelector("[name=nudge_mode]").value = nz.mode || "auto";
+  nb.querySelector("[name=nudge_max]").value = nz.max || "";
+  $("#nudgeTok").textContent = "about 30 tokens each";
+  let rules = (nz.rules || []).map(r => ({ ...r }));
+  const drawRules = () => {
+    $("#nudgeRules").replaceChildren(
+      h("p", { class: "muted small", text: "Per provider / model (first match wins; empty model = every model of that provider):" }),
+      ...rules.map((r, i) => {
+        const prov = h("select", {}, h("option", { value: "0", text: "Any provider" }), ...S.providers.map(p => h("option", { value: p.id, text: p.name })));
+        prov.value = String(r.provider_id || 0); prov.onchange = () => r.provider_id = +prov.value;
+        const model = h("input", { dir: "ltr", placeholder: "model name starts with…", value: r.model || "" }); model.oninput = () => r.model = model.value.trim();
+        const mode = h("select", {}, ...["auto", "always", "off"].map(m => h("option", { value: m, text: m }))); mode.value = r.mode || "auto"; mode.onchange = () => r.mode = mode.value;
+        const mx = h("input", { type: "number", min: "0", max: "20", dir: "ltr", placeholder: "max", value: r.max || "", style: "max-width:5em" }); mx.oninput = () => r.max = +mx.value || 0;
+        return h("div", { class: "row nudge-rule" }, prov, model, mode, mx, h("button", { type: "button", class: "ghost", text: "✕", onclick: () => { rules.splice(i, 1); drawRules(); } }));
+      }),
+      h("button", { type: "button", class: "ghost", text: "+ Rule for a provider or model", onclick: () => { rules.push({ provider_id: 0, model: "", mode: "off" }); drawRules(); } }));
+  };
+  drawRules();
   $("#btnCtxDefaultsSave").onclick = async () => {
-    try { S.settings = await api("PUT", "/api/settings", { ...S.settings, context: f.read() }); $("#ctxDefaultsMsg").textContent = "Saved."; }
+    const nudge = { mode: nb.querySelector("[name=nudge_mode]").value, max: Math.round(+nb.querySelector("[name=nudge_max]").value) || 0, rules };
+    try { S.settings = await api("PUT", "/api/settings", { ...S.settings, context: f.read(), nudge }); $("#ctxDefaultsMsg").textContent = "Saved."; }
     catch (err) { $("#ctxDefaultsMsg").textContent = err.message; }
   };
+  async function ctxDefaultTable() {
+    const box = $("#ctxDefaultTable");
+    let pv;
+    try { pv = await api("POST", "/api/context/preview", { context: f.read() }); } catch (e) { box.replaceChildren(h("p", { class: "muted small", text: e.message })); return; }
+    box.replaceChildren(
+      h("table", { class: "ctx-table", dir: "ltr" },
+        h("thead", {}, h("tr", {}, h("th", { text: "Part" }), h("th", { text: "Tokens" }), h("th", { text: "Share" }))),
+        h("tbody", {}, ...pv.parts.map(p => h("tr", {}, h("td", {}, partBlock(p)), h("td", { class: "num", text: fmtN(p.tokens) }),
+          h("td", { class: "num", text: pv.total ? Math.round(100 * p.tokens / pv.total) + "%" : "" }))),
+          h("tr", { class: "total" }, h("td", { text: "Total" }), h("td", { class: "num", text: fmtN(pv.total) }), h("td", { text: "" })))),
+      h("p", { class: "muted small", text: `Budget in effect: ${fmtN(pv.budget)} tokens · summarize at ${pv.prefs.summarize_at < 0 ? "never" : fmtN(pv.prefs.summarize_at) + " tokens"}. Later messages add earlier messages and tool results; tool groups loaded on demand add their definitions.` }));
+  }
+  ctxDefaultTable();
 }
 async function openCtxDialog() {
   if (!S.chat) return;
@@ -2469,7 +2683,7 @@ function renderCtxDialog(r) {
   const msg = h("span", { class: "muted small" });
   const est = pv ? h("div", { class: "ctx-est" },
     h("div", { class: "hi-row" }, h("span", { text: "Next message will send about" }), h("b", { dir: "ltr", text: fmtN(pv.total) + " tokens" + (pv.total && S.fxRate ? "" : "") })),
-    h("div", { class: "muted small", dir: "ltr", text: `Effective: tools ${pv.prefs.tools}, memories ${pv.prefs.memories}, history ${pv.prefs.history}${pv.prefs.history === "lean" ? " (last " + pv.prefs.lean_keep + ")" : ""}, budget ${fmtN(pv.budget)} tokens` }),
+    h("div", { class: "muted small", dir: "ltr", text: `Effective: tools ${pv.prefs.tools}, memories ${pv.prefs.memories}, history ${pv.prefs.history}${pv.prefs.history === "lean" ? " (last " + pv.prefs.lean_keep + ")" : ""}, budget ${fmtN(pv.budget)} tokens, summarize at ${pv.prefs.summarize_at < 0 ? "never" : fmtN(pv.prefs.summarize_at)}, tool results ${fmtN(pv.prefs.tool_output_max)} chars, page snapshots kept ${pv.prefs.keep_snapshots}` }),
     partsBar(pv.parts), ...pv.parts.map(p => partBlock(p))) : h("p", { class: "err-text", text: r.preview_error || "" });
   const loaded = (r.ctx && r.ctx.loaded) || [];
   body.replaceChildren(...[

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/sahand363/sark/internal/llm"
+	"github.com/sahand363/sark/internal/store"
 )
 
 const summarySystem = `You compress the history of a conversation between a user and a coding agent so the agent can continue the work with a much smaller context.
@@ -22,8 +23,8 @@ func (a *Agent) summarize(r *Run, e *runEnv) error {
 		return errors.New("not enough messages to summarize")
 	}
 	keepBudget := e.price.Context / 4 // tokens kept verbatim
-	if e.prefs.Summarize == "lean" {
-		keepBudget = min(keepBudget, leanKeep)
+	if t := SummarizeTrigger(e.prefs, e.price.Context); t > 0 {
+		keepBudget = min(keepBudget, t/3) // a third of the trigger stays verbatim
 	}
 	tokens := 0
 	cut := len(rows)
@@ -76,7 +77,7 @@ func (a *Agent) summarize(r *Run, e *runEnv) error {
 	}
 	r.emit("notice", "Summarizing older context…")
 	req := llm.Request{Model: e.chat.Model, System: summarySystem,
-		Messages: []llm.Message{{Role: "user", Content: prompt}}, MaxTokens: 4096}
+		Messages: []llm.Message{{Role: "user", Content: prompt}}, MaxTokens: e.prefs.SumMaxOut}
 	resp, err := llm.Stream(r.ctx, e.pc, req, nil)
 	if err != nil {
 		return err
@@ -85,7 +86,8 @@ func (a *Agent) summarize(r *Run, e *runEnv) error {
 	if resp.CostUSD != nil {
 		cost = *resp.CostUSD
 	}
-	_ = a.st.AddChatCost(e.chat.ID, cost, e.chat.LastContextTokens, resp.Usage.InputTokens, resp.Usage.OutputTokens)
+	_ = a.st.AddUsage(&store.Usage{ChatID: e.chat.ID, Turn: a.st.LastUserMessageID(e.chat.ID), Kind: store.UsageSummary, Model: e.chat.Model,
+		Input: resp.Usage.InputTokens, Output: resp.Usage.OutputTokens, Cached: resp.Usage.CacheRead, Cost: cost}, e.chat.LastContextTokens)
 	sum := strings.TrimSpace(resp.Message.Content)
 	if sum == "" {
 		return errors.New("empty summary")
@@ -94,7 +96,7 @@ func (a *Agent) summarize(r *Run, e *runEnv) error {
 	if err := a.st.SetSummary(e.chat.ID, sum, upto); err != nil {
 		return err
 	}
-	a.trace(r, "summary", map[string]any{"summary": sum, "summarized_upto_message": upto, "usage": resp.Usage, "cost": cost})
+	a.trace(r, "summary", map[string]any{"sent_tokens_est": EstTokens(summarySystem) + EstTokens(prompt), "sent_chars": len(prompt), "max_output_tokens": e.prefs.SumMaxOut, "request": prompt, "summary": sum, "summarized_upto_message": upto, "usage": map[string]int{"in": resp.Usage.InputTokens, "out": resp.Usage.OutputTokens, "cached": resp.Usage.CacheRead}, "cost": cost})
 	r.emit("summary", map[string]any{"upto": upto, "cost": cost})
 	if c, err := a.st.GetChat(e.chat.ID); err == nil {
 		r.emit("cost", map[string]any{"total": c.Cost, "cap": c.CostCap, "priced": e.priced})

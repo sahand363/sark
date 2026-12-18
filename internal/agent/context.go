@@ -31,7 +31,15 @@ type Prefs struct {
 	TopN         int      `json:"memory_top_n"`
 	History      string   `json:"history"` // lean | full
 	LeanKeep     int      `json:"lean_keep"`
-	Summarize    string   `json:"summarize"`
+	SummarizeAt  int      `json:"summarize_at"` // tokens; -1 = never
+	ClipKeep     int      `json:"clip_keep"`
+	ClipChars    int      `json:"clip_chars"`
+	KeepSnaps    int      `json:"keep_snapshots"`
+	ToolOutMax   int      `json:"tool_output_max"`
+	MemUser      int      `json:"mem_user_chars"`
+	MemAgent     int      `json:"mem_agent_chars"`
+	MemMaxOut    int      `json:"mem_max_out"`
+	SumMaxOut    int      `json:"summary_max_out"`
 	Budget       int      `json:"budget"` // -1 = model window
 	CustomInstr  bool     `json:"custom_instr"`
 	ProjectInstr bool     `json:"project_instr"`
@@ -68,7 +76,15 @@ func EffectivePrefs(set store.Settings, c store.ContextPrefs) Prefs {
 		TopN:         pickInt(c.MemoryTopN, g.MemoryTopN, 5),
 		History:      pick(c.History, g.History, "lean"),
 		LeanKeep:     pickInt(c.LeanKeep, g.LeanKeep, 2),
-		Summarize:    pick(c.Summarize, g.Summarize, set.SummarizeLevel, "medium"),
+		SummarizeAt:  pickInt(c.SummarizeAt, g.SummarizeAt, legacySummarize(pick(c.Summarize, g.Summarize, set.SummarizeLevel)), DefaultSummarizeAt),
+		ClipKeep:     pickInt(c.ClipKeep, g.ClipKeep),
+		ClipChars:    pickInt(c.ClipChars, g.ClipChars),
+		KeepSnaps:    pickInt(c.KeepSnapshots, g.KeepSnapshots, 1),
+		ToolOutMax:   pickInt(c.ToolOutputMax, g.ToolOutputMax, DefaultToolOutputMax),
+		MemUser:      pickInt(g.MemUserChars, 4000),
+		MemAgent:     pickInt(g.MemAgentChars, 300),
+		MemMaxOut:    pickInt(g.MemMaxOut, 1500),
+		SumMaxOut:    pickInt(g.SummaryMaxOut, 4096),
 		Budget:       pickInt(c.Budget, g.Budget, set.ContextBudget, DefaultContextBudget),
 		CustomInstr:  pick(c.CustomInstr, g.CustomInstr, "on") == "on",
 		ProjectInstr: pick(c.ProjectInstr, g.ProjectInstr, "on") == "on",
@@ -87,7 +103,58 @@ func EffectivePrefs(set store.Settings, c store.ContextPrefs) Prefs {
 	if p.LeanKeep < 0 {
 		p.LeanKeep = 0
 	}
+	if p.ClipKeep == 0 { // lean history clips old tool output harder
+		p.ClipKeep = 8
+		if p.History == "lean" {
+			p.ClipKeep = 4
+		}
+	}
+	if p.ClipChars == 0 {
+		p.ClipChars = 2000
+		if p.History == "lean" {
+			p.ClipChars = 800
+		}
+	}
+	p.ClipKeep, p.ClipChars, p.KeepSnaps = max(p.ClipKeep, 1), max(p.ClipChars, 200), max(p.KeepSnaps, 1)
+	p.ToolOutMax = max(p.ToolOutMax, 1000)
 	return p
+}
+
+// Built-in numeric defaults of the context settings.
+const (
+	DefaultSummarizeAt   = 24000 // tokens of one request that start a summary of older messages
+	DefaultToolOutputMax = 30000 // characters of one tool result
+)
+
+// legacySummarize maps the old summary-strength words (v0.4.2 and before)
+// to a token number; "" means not set.
+func legacySummarize(level string) int {
+	switch level {
+	case "off":
+		return -1
+	case "light":
+		return 27000
+	case "medium":
+		return 0 // the default
+	case "aggressive":
+		return 18000
+	case "lean":
+		return 12000
+	}
+	return 0
+}
+
+// SummarizeTrigger is the request size (tokens) that starts a summary, or
+// 0 when summaries are off. It never exceeds 90% of the model's window.
+func SummarizeTrigger(p Prefs, window int) int {
+	if p.SummarizeAt < 0 {
+		return 0
+	}
+	t := p.SummarizeAt
+	if window > 0 && t > window*9/10 {
+		t = window * 9 / 10
+	}
+	return t
 }
 
 // ---------- token estimate ----------
@@ -497,7 +564,7 @@ func MergeKeyNotes(old string, add []string) string {
 func leanCut(msgs []llm.Message, keep int) ([]llm.Message, bool) {
 	seen := 0
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role == "user" {
+		if msgs[i].Role == "user" && !msgs[i].Nudge {
 			seen++
 			if seen == keep+1 {
 				return msgs[i:], i > 0
@@ -525,7 +592,7 @@ func part(key, label, text string, items ...string) CtxPart {
 // lastUserText is the newest user message of a history.
 func lastUserText(msgs []llm.Message) string {
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role == "user" {
+		if msgs[i].Role == "user" && !msgs[i].Nudge {
 			return msgs[i].Content
 		}
 	}
@@ -536,9 +603,10 @@ func lastUserText(msgs []llm.Message) string {
 func (a *Agent) assemble(e *runEnv, noImages bool, draft string) (llm.Request, []CtxPart, error) {
 	var history []llm.Message
 	var err error
+	var trim TrimStats
 	cut := false
 	if e.prefs.History == "lean" {
-		if history, err = a.history(e.chat, true); err != nil {
+		if history, trim, err = a.history(e.chat, e.prefs); err != nil {
 			return llm.Request{}, nil, err
 		}
 		start := 0
@@ -550,7 +618,7 @@ func (a *Agent) assemble(e *runEnv, noImages bool, draft string) (llm.Request, [
 		if cut {
 			history = sanitize(kept)
 		}
-	} else if history, err = a.history(e.chat, e.prefs.Summarize == "lean"); err != nil {
+	} else if history, trim, err = a.history(e.chat, e.prefs); err != nil {
 		return llm.Request{}, nil, err
 	}
 	if noImages {
@@ -588,11 +656,11 @@ func (a *Agent) assemble(e *runEnv, noImages bool, draft string) (llm.Request, [
 		parts = append(parts, CtxPart{Key: "tools", Label: fmt.Sprintf("Tool definitions (%d)", len(tools)), Tokens: EstTokens(string(b)), Text: string(b), Items: items})
 	}
 	// history parts
-	var sum, hist, cur, results strings.Builder
-	nHist, nRes, nImg := 0, 0, 0
+	var sum, hist, cur, results, nudges strings.Builder
+	nHist, nRes, nImg, nNudge := 0, 0, 0, 0
 	lastUser := -1
 	for i, m := range history {
-		if m.Role == "user" {
+		if m.Role == "user" && !m.Nudge {
 			lastUser = i
 		}
 	}
@@ -601,6 +669,9 @@ func (a *Agent) assemble(e *runEnv, noImages bool, draft string) (llm.Request, [
 		switch {
 		case i == 0 && m.Role == "user" && strings.HasPrefix(m.Content, "[Summary of the earlier part"):
 			sum.WriteString(m.Content)
+		case m.Nudge:
+			nNudge++
+			nudges.WriteString(m.Content + "\n")
 		case m.Role == "tool":
 			nRes++
 			results.WriteString(render(m) + "\n")
@@ -624,8 +695,22 @@ func (a *Agent) assemble(e *runEnv, noImages bool, draft string) (llm.Request, [
 	if results.Len() > 0 {
 		parts = append(parts, part("tool_results", fmt.Sprintf("Tool calls and results (%d)", nRes), results.String()))
 	}
+	if nudges.Len() > 0 {
+		parts = append(parts, part("nudge", fmt.Sprintf("Auto-continue nudges (%d, hidden)", nNudge), nudges.String()))
+	}
 	if cur.Len() > 0 {
 		parts = append(parts, part("message", "Current message", cur.String()))
+	}
+	if trim.Snapshots > 0 || trim.ClippedChars > 0 {
+		var items []string
+		if trim.Snapshots > 0 {
+			items = append(items, fmt.Sprintf("%d older page snapshot(s) replaced by a one-line stub: %d chars, about %d tokens saved (keep newest %d)", trim.Snapshots, trim.SnapChars, (trim.SnapChars+3)/4, e.prefs.KeepSnaps))
+		}
+		if trim.ClippedChars > 0 {
+			items = append(items, fmt.Sprintf("Older tool results cut to %d chars (newest %d whole): %d chars, about %d tokens saved", e.prefs.ClipChars, e.prefs.ClipKeep, trim.ClippedChars, (trim.ClippedChars+3)/4))
+		}
+		parts = append(parts, CtxPart{Key: "saved", Label: fmt.Sprintf("Not sent (saved ~%d tokens)", (trim.SnapChars+trim.ClippedChars+3)/4), Tokens: 0,
+			Text: strings.Join(items, "\n") + "\nThe saved chat is unchanged; only this request leaves these out.", Items: items})
 	}
 	if nImg > 0 {
 		parts = append(parts, CtxPart{Key: "images", Label: fmt.Sprintf("Images (%d)", nImg), Tokens: nImg * 1000, Text: "Image attachments are counted at about 1,000 tokens each."})
@@ -767,5 +852,23 @@ func (a *Agent) PreviewContext(chatID int64, text string) (Preview, error) {
 	if text != "" {
 		parts = append(parts, part("draft", "Your draft message", text))
 	}
+	return Preview{Prefs: e.prefs, Parts: parts, Total: estTotal(parts), Groups: a.toolGroups(e), Budget: e.price.Context}, nil
+}
+
+// PreviewDefault estimates what the first message of a new chat sends under
+// the given settings (Settings > Context table, updated as the user edits).
+func (a *Agent) PreviewDefault(set store.Settings, text string) (Preview, error) {
+	e, err := a.envWith(store.Chat{}, set)
+	if err != nil {
+		return Preview{}, err
+	}
+	if text == "" {
+		text = "Hello, can you check the disk space on my server?"
+	}
+	_, parts, err := a.assemble(e, false, text)
+	if err != nil {
+		return Preview{}, err
+	}
+	parts = append(parts, part("draft", "Your message (example)", text))
 	return Preview{Prefs: e.prefs, Parts: parts, Total: estTotal(parts), Groups: a.toolGroups(e), Budget: e.price.Context}, nil
 }

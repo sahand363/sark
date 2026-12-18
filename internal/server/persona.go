@@ -106,3 +106,49 @@ func (s *Server) personaOwner(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, map[string]bool{"ok": true})
 }
+
+// POST /api/persona/preview {config}: the exact system prompt a stranger and
+// the owner would get with these (unsaved) settings, section by section.
+func (s *Server) personaPreview(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Config *pbot.Config `json:"config"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	cfg := s.pb.Config()
+	if in.Config != nil {
+		cfg = *in.Config
+	}
+	writeJSON(w, s.pb.Preview(cfg))
+}
+
+func (s *Server) personaSuggestions(w http.ResponseWriter, r *http.Request) {
+	list, run := s.pb.Suggestions()
+	if list == nil {
+		list = []pbot.Suggestion{}
+	}
+	writeJSON(w, map[string]any{"suggestions": list, "last_run": run})
+}
+
+func (s *Server) personaSuggest(w http.ResponseWriter, r *http.Request) {
+	if _, err := s.pb.Suggest(r.Context()); err != nil {
+		httpError(w, 400, err.Error())
+		return
+	}
+	s.personaSuggestions(w, r)
+}
+
+func (s *Server) personaDecide(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Keep bool `json:"keep"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if err := s.pb.DecideSuggestion(pathID(r), in.Keep); err != nil {
+		httpError(w, 400, err.Error())
+		return
+	}
+	s.personaSuggestions(w, r)
+}

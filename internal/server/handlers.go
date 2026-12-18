@@ -66,11 +66,34 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch in.SummarizeLevel {
-	case "off", "light", "medium", "aggressive", "lean":
+	case "", "off", "light", "medium", "aggressive", "lean":
 	default:
 		httpError(w, 400, "invalid summarize level")
 		return
 	}
+	switch in.CostDisplay {
+	case "", "toman", "usd", "both", "tokens":
+	default:
+		httpError(w, 400, "cost display must be toman, usd, both or tokens")
+		return
+	}
+	switch in.Nudge.Mode {
+	case "", "off", "auto", "always":
+	default:
+		httpError(w, 400, "nudge mode must be off, auto or always")
+		return
+	}
+	in.Nudge.Max = min(max(in.Nudge.Max, -1), 20)
+	var rules []store.NudgeRule
+	for _, nr := range in.Nudge.Rules {
+		if nr.Mode != "off" && nr.Mode != "auto" && nr.Mode != "always" {
+			continue
+		}
+		nr.Model, nr.Max = strings.TrimSpace(nr.Model), min(max(nr.Max, 0), 20)
+		rules = append(rules, nr)
+	}
+	in.Nudge.Rules = rules
+	in.Context = cleanPrefs(in.Context)
 	if in.TraceMaxKB < 0 {
 		in.TraceMaxKB = 0
 	}
@@ -1259,7 +1282,18 @@ func (s *Server) traces(w http.ResponseWriter, r *http.Request) {
 			httpError(w, 500, err.Error())
 			return
 		}
-		writeJSON(w, p)
+		// running total for the top of the panel: the chats' header totals
+		var tin, tout int64
+		var cost float64
+		for _, id := range ids {
+			if c, err := s.st.GetChat(id); err == nil {
+				tin, tout, cost = tin+c.TokensIn, tout+c.TokensOut, cost+c.Cost
+			}
+		}
+		writeJSON(w, struct {
+			store.TracePage
+			Totals map[string]any `json:"totals"`
+		}{p, map[string]any{"input": tin, "output": tout, "cost": cost}})
 		return
 	}
 	after, _ := strconv.ParseInt(q.Get("after"), 10, 64)

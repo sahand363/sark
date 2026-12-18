@@ -35,6 +35,8 @@ type PBUser struct {
 	Messages     int     `json:"messages"`
 	Cost         float64 `json:"cost"`
 	LastText     string  `json:"last_text"`
+	LastIn       int     `json:"last_in"`  // tokens in of the newest reply
+	LastOut      int     `json:"last_out"` // tokens out of the newest reply
 }
 
 // PBMessage is one line of a persona-bot conversation.
@@ -230,7 +232,9 @@ func (s *Store) PBUsers() ([]PBUser, error) {
 		(SELECT COALESCE(SUM(tokens_cached),0) FROM pb_messages m WHERE m.tg_id=u.tg_id),
 		(SELECT COUNT(*) FROM pb_messages m WHERE m.tg_id=u.tg_id AND m.role='user'),
 		(SELECT COALESCE(SUM(cost),0) FROM pb_messages m WHERE m.tg_id=u.tg_id),
-		COALESCE((SELECT content FROM pb_messages m WHERE m.tg_id=u.tg_id AND m.role='user' ORDER BY id DESC LIMIT 1),'')
+		COALESCE((SELECT content FROM pb_messages m WHERE m.tg_id=u.tg_id AND m.role='user' ORDER BY id DESC LIMIT 1),''),
+		COALESCE((SELECT tokens_in FROM pb_messages m WHERE m.tg_id=u.tg_id AND m.role='assistant' ORDER BY id DESC LIMIT 1),0),
+		COALESCE((SELECT tokens_out FROM pb_messages m WHERE m.tg_id=u.tg_id AND m.role='assistant' ORDER BY id DESC LIMIT 1),0)
 		FROM pb_users u ORDER BY u.last_seen DESC`)
 	if err != nil {
 		return nil, err
@@ -239,7 +243,7 @@ func (s *Store) PBUsers() ([]PBUser, error) {
 	var out []PBUser
 	for rows.Next() {
 		var u PBUser
-		if err := rows.Scan(&u.TgID, &u.Name, &u.Username, &u.FirstSeen, &u.LastSeen, &u.Blocked, &u.IsOwner, &u.TokensIn, &u.TokensOut, &u.TokensCached, &u.Messages, &u.Cost, &u.LastText); err != nil {
+		if err := rows.Scan(&u.TgID, &u.Name, &u.Username, &u.FirstSeen, &u.LastSeen, &u.Blocked, &u.IsOwner, &u.TokensIn, &u.TokensOut, &u.TokensCached, &u.Messages, &u.Cost, &u.LastText, &u.LastIn, &u.LastOut); err != nil {
 			return nil, err
 		}
 		if r := []rune(u.LastText); len(r) > 80 {

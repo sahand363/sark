@@ -157,6 +157,13 @@ func (s *Server) putBrowserPrefs(w http.ResponseWriter, r *http.Request) {
 		httpError(w, 400, "release after must be 0 (never) to 1440 minutes")
 		return
 	}
+	if in.ActionSnapMax != 0 {
+		in.ActionSnapMax = min(max(in.ActionSnapMax, 1000), 200_000)
+	}
+	if in.FullSnapMax != 0 {
+		in.FullSnapMax = min(max(in.FullSnapMax, 1000), 400_000)
+	}
+	in.DiffMaxPct = min(max(in.DiffMaxPct, -1), 100)
 	in.Set = true
 	set, err := s.st.GetSettings()
 	if err != nil {

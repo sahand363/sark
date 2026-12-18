@@ -58,6 +58,22 @@ type Config struct {
 	TTSVoice        string `json:"tts_voice"`
 	Stickers        bool   `json:"stickers"`     // may answer with stickers
 	StickerSets     string `json:"sticker_sets"` // extra sticker pack names, comma separated
+
+	// What each message sends, in numbers (Settings > Persona bot).
+	PublicMaxChars  int `json:"public_max_chars"`  // public example lines (newest kept)
+	PrivateMaxChars int `json:"private_max_chars"` // pasted private conversations (owner only, unless SamplesPublic)
+	OwnMaxChars     int `json:"own_max_chars"`     // the owner's own lines typed to the bot
+	HistoryMsgs     int `json:"history_msgs"`      // earlier messages of the same person sent with each message
+	MaxOutTokens    int `json:"max_out_tokens"`    // max output tokens per call
+
+	// Suggested style lines: a model picks short lines from the owner's own
+	// chat (and, if allowed, the private samples) that show the style with
+	// nothing private in them; the owner keeps or discards each.
+	SuggestProviderID  int64  `json:"suggest_provider_id"` // 0 = the bot's provider
+	SuggestModel       string `json:"suggest_model"`       // "" = the bot's model
+	SuggestFromSamples bool   `json:"suggest_from_samples"`
+	SuggestEvery       int    `json:"suggest_every"`     // suggest after every N owner messages (0 = only on the button)
+	SuggestMaxChars    int    `json:"suggest_max_chars"` // characters of source text sent to make suggestions
 }
 
 // Defaults for a new setup.
@@ -72,13 +88,45 @@ func Defaults() Config {
 		Effort:        "low",
 		VoiceOffText:  "ویس رو نمی‌تونم گوش بدم 🙈 بنویس لطفاً",
 		Stickers:      true,
+
+		PublicMaxChars:  DefaultPublicMax,
+		PrivateMaxChars: DefaultPrivateMax,
+		OwnMaxChars:     DefaultOwnMax,
+		HistoryMsgs:     DefaultHistoryMsgs,
+		MaxOutTokens:    DefaultMaxOut,
+		SuggestMaxChars: 6000,
 	}
 }
 
+// Defaults of the numeric caps (v0.4.2 sent 40000 + 40000 + 12000 chars,
+// 30 history messages and up to 1500 output tokens).
 const (
-	maxSamples  = 40000 // characters of samples sent to the model
-	maxOwnLines = 12000 // characters of the owner's own bot messages sent as examples
+	DefaultPublicMax   = 8000
+	DefaultPrivateMax  = 12000
+	DefaultOwnMax      = 4000
+	DefaultHistoryMsgs = 10
+	DefaultMaxOut      = 1500
 )
+
+// norm fills unset (zero) caps with the defaults; -1 means none sent.
+func (c Config) norm() Config {
+	fill := func(v *int, d int) {
+		if *v == 0 {
+			*v = d
+		}
+		if *v < 0 {
+			*v = 0
+		}
+	}
+	fill(&c.PublicMaxChars, DefaultPublicMax)
+	fill(&c.PrivateMaxChars, DefaultPrivateMax)
+	fill(&c.OwnMaxChars, DefaultOwnMax)
+	fill(&c.HistoryMsgs, DefaultHistoryMsgs)
+	fill(&c.MaxOutTokens, DefaultMaxOut)
+	fill(&c.SuggestMaxChars, 6000)
+	c.MaxOutTokens = max(c.MaxOutTokens, 64)
+	return c
+}
 
 // Bot manages the persona bot connection.
 type Bot struct {
@@ -467,6 +515,9 @@ func (b *Bot) handle(ctx context.Context, tok string, uid int64, name, username 
 	if in.sticker != nil && owner {
 		b.learnSticker(in.sticker)
 	}
+	if owner {
+		b.maybeSuggest(cfg)
+	}
 	var vuse usage
 	if in.voiceID != "" {
 		if cfg.VoiceProviderID == 0 || in.voiceDur > 600 {
@@ -526,11 +577,51 @@ func (b *Bot) typing(ctx context.Context, tok string, uid int64) func() {
 	return cancel
 }
 
+// Section is one labelled part of the persona system prompt.
+type Section struct {
+	Key    string `json:"key"`
+	Label  string `json:"label"`
+	Text   string `json:"text"`
+	Tokens int    `json:"tokens"`
+	Cap    int    `json:"cap,omitempty"`  // character cap in effect (0 = none)
+	Full   int    `json:"full,omitempty"` // characters before the cap
+}
+
 // SystemPrompt builds the persona instructions (exported for the preview/test).
 func SystemPrompt(cfg Config, userName string, talkingToOwner bool, ownLines []string, stk []Sticker) string {
+	var s strings.Builder
+	for _, p := range PromptSections(cfg, userName, talkingToOwner, ownLines, stk) {
+		s.WriteString(p.Text)
+	}
+	return s.String()
+}
+
+// lastChars keeps the newest n characters of s, cut at a line start.
+func lastChars(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	t := string(r[len(r)-n:])
+	if i := strings.IndexByte(t, '\n'); i >= 0 && i < len(t)-1 {
+		t = t[i+1:]
+	}
+	return t
+}
+
+// PromptSections builds the system prompt in labelled parts, applying the
+// character caps of cfg.
+func PromptSections(cfg Config, userName string, talkingToOwner bool, ownLines []string, stk []Sticker) []Section {
+	cfg = cfg.norm()
 	owner := strings.TrimSpace(cfg.OwnerName)
 	if owner == "" {
 		owner = "the owner"
+	}
+	var out []Section
+	add := func(key, label, text string, capN, full int) {
+		if text != "" {
+			out = append(out, Section{Key: key, Label: label, Text: text, Tokens: agent.EstTokens(text), Cap: capN, Full: full})
+		}
 	}
 	var s strings.Builder
 	fmt.Fprintf(&s, "You are a chat bot on Telegram that talks the way %s talks. You were made by %s.\n", owner, owner)
@@ -548,43 +639,46 @@ func SystemPrompt(cfg Config, userName string, talkingToOwner bool, ownLines []s
 	if cfg.TTSProviderID != 0 {
 		s.WriteString("- You can send a voice message, but only when the user asks for one (e.g. «ویس بده», «با صدا بگو»): write [voice] then exactly the words to say, in natural spoken form, then [/voice]. Keep a voice under about 40 seconds of speech. Nothing else needs to go with it.\n")
 	}
+	add("rules", "Rules", s.String(), 0, 0)
 	if p := strings.TrimSpace(cfg.Persona); p != "" {
-		fmt.Fprintf(&s, "\n## About %s and how to behave (from %s)\n%s\n", owner, owner, p)
+		add("persona", "Persona (about you)", fmt.Sprintf("\n## About %s and how to behave (from %s)\n%s\n", owner, owner, p), 0, 0)
 	}
 	// Private material (pasted chats with other people, the owner's own chat
 	// with the bot) only reaches the model when the owner is the one talking,
 	// unless the owner explicitly opted in to using it with everyone.
 	private := talkingToOwner || cfg.SamplesPublic
-	if ex := strings.TrimSpace(cfg.PublicSamples); ex != "" {
-		if r := []rune(ex); len(r) > maxSamples {
-			ex = string(r[len(r)-maxSamples:])
-		}
-		fmt.Fprintf(&s, "\n## Example lines (imitate the lines written by %s)\n%s\n", owner, ex)
+	if ex := strings.TrimSpace(cfg.PublicSamples); ex != "" && cfg.PublicMaxChars > 0 {
+		full := len([]rune(ex))
+		add("public", "Public example lines", fmt.Sprintf("\n## Example lines (imitate the lines written by %s)\n%s\n", owner, lastChars(ex, cfg.PublicMaxChars)), cfg.PublicMaxChars, full)
 	}
-	if ex := strings.TrimSpace(cfg.Samples); ex != "" && private {
-		if r := []rune(ex); len(r) > maxSamples {
-			ex = string(r[len(r)-maxSamples:])
-		}
-		fmt.Fprintf(&s, "\n## Example conversations (imitate the lines written by %s)\n%s\n", owner, ex)
+	if ex := strings.TrimSpace(cfg.Samples); ex != "" && private && cfg.PrivateMaxChars > 0 {
+		full := len([]rune(ex))
+		add("private", "Private example conversations", fmt.Sprintf("\n## Example conversations (imitate the lines written by %s)\n%s\n", owner, lastChars(ex, cfg.PrivateMaxChars)), cfg.PrivateMaxChars, full)
 	}
-	if len(ownLines) > 0 && private {
-		fmt.Fprintf(&s, "\n## Messages %s typed themselves (copy this writing exactly: spelling, informal word forms, punctuation, emoji, line length)\n", owner)
+	if len(ownLines) > 0 && private && cfg.OwnMaxChars > 0 {
+		var b strings.Builder
+		fmt.Fprintf(&b, "\n## Messages %s typed themselves (copy this writing exactly: spelling, informal word forms, punctuation, emoji, line length)\n", owner)
 		for _, l := range ownLines {
-			s.WriteString("- " + strings.ReplaceAll(l, "\n", " / ") + "\n")
+			b.WriteString("- " + strings.ReplaceAll(l, "\n", " / ") + "\n")
 		}
+		add("own", fmt.Sprintf("Your own lines (%d)", len(ownLines)), b.String(), cfg.OwnMaxChars, 0)
 	}
 	// Everything above stays the same from message to message, so providers
 	// that cache prompts can reuse it; what changes per person comes last.
-	s.WriteString("\n## This chat\n")
-	if len(stk) > 0 {
-		fmt.Fprintf(&s, "- You can send a Telegram sticker by writing [sticker:ID] on its own line. Stickers you have (id = emoji): %s. Prefer the stickers %s sent themselves, in the same kind of moment they used them (lines like \"(after bot said: …) [sticker 😂 id:…]\" show when). Use them about as often as %s does, at most one per reply; a sticker can be the whole reply.\n", stickerList(stk), owner, owner)
-	}
+	var c strings.Builder
+	c.WriteString("\n## This chat\n")
 	if talkingToOwner {
-		fmt.Fprintf(&s, "- You are talking to %s, who made you. They are teaching you how they write.\n", owner)
+		fmt.Fprintf(&c, "- You are talking to %s, who made you. They are teaching you how they write.\n", owner)
 	} else if userName != "" {
-		fmt.Fprintf(&s, "- The person you are talking to calls themselves %q on Telegram.\n", userName)
+		fmt.Fprintf(&c, "- The person you are talking to calls themselves %q on Telegram.\n", userName)
 	}
-	return s.String()
+	if len(stk) > 0 {
+		add("chat", "This chat", c.String(), 0, 0)
+		add("stickers", fmt.Sprintf("Stickers (%d)", len(stk)), fmt.Sprintf("- You can send a Telegram sticker by writing [sticker:ID] on its own line. Stickers you have (id = emoji): %s. Prefer the stickers %s sent themselves, in the same kind of moment they used them (lines like \"(after bot said: …) [sticker 😂 id:…]\" show when). Use them about as often as %s does, at most one per reply; a sticker can be the whole reply.\n", stickerList(stk), owner, owner), 0, 0)
+		return out
+	}
+	add("chat", "This chat", c.String(), 0, 0)
+	return out
 }
 
 var tools = []llm.ToolDef{
@@ -592,6 +686,25 @@ var tools = []llm.ToolDef{
 		Schema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}`)},
 	{Name: "web_fetch", Description: "Read a web page as text.",
 		Schema: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}`)},
+}
+
+// historyMessages turns saved lines into alternating chat messages.
+func historyMessages(hist []store.PBMessage) []llm.Message {
+	var msgs []llm.Message
+	for _, m := range hist {
+		if strings.HasPrefix(m.Content, "[error]") {
+			continue
+		}
+		if len(msgs) > 0 && msgs[len(msgs)-1].Role == m.Role { // keep roles alternating
+			msgs[len(msgs)-1].Content += "\n" + m.Content
+			continue
+		}
+		msgs = append(msgs, llm.Message{Role: m.Role, Content: m.Content})
+	}
+	for len(msgs) > 0 && msgs[0].Role != "user" {
+		msgs = msgs[1:]
+	}
+	return msgs
 }
 
 type usage struct {
@@ -626,35 +739,23 @@ func (b *Bot) answer(ctx context.Context, cfg Config, uid int64, name string, ow
 	pc := llm.ProviderConfig{Kind: prov.Kind, BaseURL: prov.BaseURL, APIKey: key}
 	price, _ := agent.LookupPrice(settings.Pricing, model)
 
-	hist, err := b.st.PBHistory(uid, 30)
+	cfg = cfg.norm()
+	hist, err := b.st.PBHistory(uid, cfg.HistoryMsgs)
 	if err != nil {
 		return "", use, err
 	}
-	var msgs []llm.Message
-	for _, m := range hist {
-		if strings.HasPrefix(m.Content, "[error]") {
-			continue
-		}
-		if len(msgs) > 0 && msgs[len(msgs)-1].Role == m.Role { // keep roles alternating
-			msgs[len(msgs)-1].Content += "\n" + m.Content
-			continue
-		}
-		msgs = append(msgs, llm.Message{Role: m.Role, Content: m.Content})
-	}
-	for len(msgs) > 0 && msgs[0].Role != "user" {
-		msgs = msgs[1:]
-	}
+	msgs := historyMessages(hist)
 	var tl []llm.ToolDef
 	if cfg.WebSearch {
 		tl = tools
 	}
-	ownLines, _ := b.st.PBOwnerLines(maxOwnLines)
+	ownLines, _ := b.st.PBOwnerLines(cfg.OwnMaxChars)
 	sys := SystemPrompt(cfg, name, owner, ownLines, stk)
 	effort := cfg.Effort
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	for step := 0; step < 6; step++ {
-		req := llm.Request{Model: model, System: sys, Messages: msgs, Tools: tl, MaxTokens: 1500, IdleTimeout: 5 * time.Minute, ReasoningEffort: effort}
+		req := llm.Request{Model: model, System: sys, Messages: msgs, Tools: tl, MaxTokens: cfg.MaxOutTokens, IdleTimeout: 5 * time.Minute, ReasoningEffort: effort}
 		if step == 5 {
 			req.Tools = nil
 		}
