@@ -119,3 +119,65 @@ func TestSyncMigrationOfOldDB(t *testing.T) {
 		t.Fatalf("re-apply own items: %d %v", n, err)
 	}
 }
+
+// v0.4.1: a chat's context settings and key notes, and the Settings >
+// Context defaults, travel with the sync and update in place.
+func TestSyncChatContextAndKeyNotes(t *testing.T) {
+	a, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	b, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	c := Chat{Title: "ctx"}
+	if err := a.CreateChat(&c); err != nil {
+		t.Fatal(err)
+	}
+	cc := ChatContext{ContextPrefs: ContextPrefs{Tools: "all", History: "full", LeanKeep: 4}, Loaded: []string{"files"}}
+	if err := a.SetChatContext(c.ID, cc); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.SetChatKeyNotes(c.ID, "port 8080"); err != nil {
+		t.Fatal(err)
+	}
+	set, _ := a.GetSettings()
+	set.Context = ContextPrefs{Memories: "off", Core: "compact"}
+	set.HideMsgCost = true
+	if err := a.SaveSettings(set); err != nil {
+		t.Fatal(err)
+	}
+	move := func() {
+		for _, k := range []string{SyncChat, SyncSettings} {
+			items, _, _, err := a.SyncExport(k, 0, 100, SyncOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.SyncApply(context.Background(), items, SyncOptions{Origin: "a"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	move()
+	got, err := b.GetChat(b.ChatIDByUUID(a.ChatUUID(c.ID)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Ctx.Tools != "all" || got.Ctx.LeanKeep != 4 || len(got.Ctx.Loaded) != 1 || got.KeyNotes != "port 8080" {
+		t.Fatalf("chat ctx not synced: %+v %q", got.Ctx, got.KeyNotes)
+	}
+	bs, _ := b.GetSettings()
+	if bs.Context.Memories != "off" || bs.Context.Core != "compact" || !bs.HideMsgCost {
+		t.Fatalf("settings context not synced: %+v", bs.Context)
+	}
+	if err := a.SetChatKeyNotes(c.ID, "port 8080\nuses docker"); err != nil {
+		t.Fatal(err)
+	}
+	move()
+	if got, _ = b.GetChat(got.ID); got.KeyNotes != "port 8080\nuses docker" {
+		t.Fatalf("key notes update not synced: %q", got.KeyNotes)
+	}
+}

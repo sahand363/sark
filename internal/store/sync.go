@@ -63,6 +63,12 @@ CREATE TRIGGER IF NOT EXISTS sync_chats_meta AFTER UPDATE OF title,project_id,pr
   DELETE FROM sync_changes WHERE kind='chat' AND key=NEW.uuid;
   INSERT INTO sync_changes(kind,key) VALUES('chat',NEW.uuid);
 END;
+CREATE TRIGGER IF NOT EXISTS sync_chats_ctx AFTER UPDATE OF ctx,keynotes ON chats
+  WHEN NEW.updated_at=OLD.updated_at AND (NEW.ctx IS NOT OLD.ctx OR NEW.keynotes IS NOT OLD.keynotes) BEGIN
+  UPDATE chats SET updated_at=` + sqlNowMS + ` WHERE id=NEW.id;
+  DELETE FROM sync_changes WHERE kind='chat' AND key=NEW.uuid;
+  INSERT INTO sync_changes(kind,key) VALUES('chat',NEW.uuid);
+END;
 CREATE TRIGGER IF NOT EXISTS sync_chats_cost AFTER UPDATE OF cost,tokens_in,tokens_out ON chats
   WHEN NEW.cost IS NOT OLD.cost OR NEW.tokens_in IS NOT OLD.tokens_in OR NEW.tokens_out IS NOT OLD.tokens_out BEGIN
   DELETE FROM sync_changes WHERE kind='chat' AND key=NEW.uuid;
@@ -285,6 +291,8 @@ type SyncChatData struct {
 	TokensOut    int64   `json:"tokens_out"`
 	Created      int64   `json:"created"`
 	UpdatedAt    int64   `json:"updated_at"`
+	Ctx          string  `json:"ctx,omitempty"`      // ChatContext JSON (per-chat context settings)
+	KeyNotes     string  `json:"keynotes,omitempty"` // lean-mode key notes
 }
 
 // SyncMsgData is one message (append-only).
@@ -320,6 +328,8 @@ type SyncSettingsData struct {
 	MemoryAuto          string           `json:"memory_auto"`
 	Pricing             map[string]Price `json:"pricing"`
 	UsdTomanRate        float64          `json:"usd_toman_rate"`
+	Context             *ContextPrefs    `json:"context,omitempty"`
+	HideMsgCost         bool             `json:"hide_msg_cost,omitempty"`
 }
 
 // SyncModelRef is a ModelRef with the provider's uuid.
@@ -506,9 +516,9 @@ func (s *Store) exportOne(kind, key string, opt SyncOptions) (SyncItem, bool, er
 		data = d
 	case SyncChat:
 		var d SyncChatData
-		err := s.db.QueryRow(`SELECT c.uuid,c.title,COALESCE(pj.uuid,''),COALESCE(pv.uuid,''),c.model,c.cost_cap,c.cost,c.tokens_in,c.tokens_out,c.created,c.updated_at
+		err := s.db.QueryRow(`SELECT c.uuid,c.title,COALESCE(pj.uuid,''),COALESCE(pv.uuid,''),c.model,c.cost_cap,c.cost,c.tokens_in,c.tokens_out,c.created,c.updated_at,c.ctx,c.keynotes
 			FROM chats c LEFT JOIN projects pj ON pj.id=c.project_id LEFT JOIN providers pv ON pv.id=c.provider_id WHERE c.uuid=?`, key).
-			Scan(&d.UUID, &d.Title, &d.ProjectUUID, &d.ProviderUUID, &d.Model, &d.CostCap, &d.Cost, &d.TokensIn, &d.TokensOut, &d.Created, &d.UpdatedAt)
+			Scan(&d.UUID, &d.Title, &d.ProjectUUID, &d.ProviderUUID, &d.Model, &d.CostCap, &d.Cost, &d.TokensIn, &d.TokensOut, &d.Created, &d.UpdatedAt, &d.Ctx, &d.KeyNotes)
 		if errors.Is(err, sql.ErrNoRows) {
 			return gone()
 		}
@@ -539,7 +549,9 @@ func (s *Store) exportOne(kind, key string, opt SyncOptions) (SyncItem, bool, er
 		d := SyncSettingsData{AgentStyle: st.AgentStyle, SummarizeLevel: st.SummarizeLevel, DefaultCostCap: st.DefaultCostCap,
 			MaxSteps: st.MaxSteps, MaxOutputTokens: st.MaxOutputTokens, DefaultModel: st.DefaultModel, CustomInstructions: st.CustomInstructions,
 			ContextBudget: st.ContextBudget, SwitchAfterSec: st.SwitchAfterSec, MemoryEnabled: st.MemoryEnabled, MemoryAuto: st.MemoryAuto,
-			Pricing: st.Pricing, UsdTomanRate: st.UsdTomanRate, Fallback: []SyncModelRef{}}
+			Pricing: st.Pricing, UsdTomanRate: st.UsdTomanRate, Fallback: []SyncModelRef{}, HideMsgCost: st.HideMsgCost}
+		ctxp := st.Context
+		d.Context = &ctxp
 		d.UpdatedAt = s.settingsSyncAt(s.db)
 		d.DefaultProviderUUID = mapUUID(opt.ProviderOut, s.providerUUID(s.db, st.DefaultProviderID))
 		for _, f := range st.FallbackModels {
@@ -774,9 +786,9 @@ func (s *Store) applyOne(tx *sql.Tx, it SyncItem, opt SyncOptions) (bool, error)
 		err := tx.QueryRow(`SELECT id,project_id,provider_id,cost,tokens_in,tokens_out,updated_at FROM chats WHERE uuid=?`, d.UUID).
 			Scan(&c.ID, &c.ProjectID, &c.ProviderID, &c.Cost, &c.TokensIn, &c.TokensOut, &lat)
 		if errors.Is(err, sql.ErrNoRows) {
-			_, err := tx.Exec(`INSERT INTO chats(project_id,title,provider_id,model,state,cost,cost_cap,tokens_in,tokens_out,created,updated,uuid,updated_at,origin)
-				VALUES(?,?,?,?,'idle',?,?,?,?,?,?,?,?,'remote')`,
-				proj, d.Title, prov, d.Model, d.Cost, d.CostCap, d.TokensIn, d.TokensOut, d.Created, d.Created, d.UUID, d.UpdatedAt)
+			_, err := tx.Exec(`INSERT INTO chats(project_id,title,provider_id,model,state,cost,cost_cap,tokens_in,tokens_out,created,updated,uuid,updated_at,origin,ctx,keynotes)
+				VALUES(?,?,?,?,'idle',?,?,?,?,?,?,?,?,'remote',?,?)`,
+				proj, d.Title, prov, d.Model, d.Cost, d.CostCap, d.TokensIn, d.TokensOut, d.Created, d.Created, d.UUID, d.UpdatedAt, d.Ctx, d.KeyNotes)
 			return err == nil, err
 		}
 		if err != nil {
@@ -790,8 +802,8 @@ func (s *Store) applyOne(tx *sql.Tx, it SyncItem, opt SyncOptions) (bool, error)
 			if proj == 0 && d.ProjectUUID != "" {
 				proj = c.ProjectID
 			}
-			if _, err := tx.Exec(`UPDATE chats SET title=?,project_id=?,provider_id=?,model=?,cost_cap=?,updated_at=? WHERE id=?`,
-				d.Title, proj, prov, d.Model, d.CostCap, d.UpdatedAt, c.ID); err != nil {
+			if _, err := tx.Exec(`UPDATE chats SET title=?,project_id=?,provider_id=?,model=?,cost_cap=?,ctx=?,keynotes=?,updated_at=? WHERE id=?`,
+				d.Title, proj, prov, d.Model, d.CostCap, d.Ctx, d.KeyNotes, d.UpdatedAt, c.ID); err != nil {
 				return false, err
 			}
 			changed = true
@@ -845,6 +857,10 @@ func (s *Store) applyOne(tx *sql.Tx, it SyncItem, opt SyncOptions) (bool, error)
 		st.MaxSteps, st.MaxOutputTokens, st.DefaultModel = d.MaxSteps, d.MaxOutputTokens, d.DefaultModel
 		st.CustomInstructions, st.ContextBudget, st.SwitchAfterSec = d.CustomInstructions, d.ContextBudget, d.SwitchAfterSec
 		st.MemoryEnabled, st.MemoryAuto, st.UsdTomanRate = d.MemoryEnabled, d.MemoryAuto, d.UsdTomanRate
+		st.HideMsgCost = d.HideMsgCost
+		if d.Context != nil {
+			st.Context = *d.Context
+		}
 		if d.Pricing != nil {
 			st.Pricing = d.Pricing
 		}

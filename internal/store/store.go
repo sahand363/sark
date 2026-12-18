@@ -66,6 +66,9 @@ CREATE TABLE IF NOT EXISTS file_snapshots (
   id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL, turn INTEGER NOT NULL, path TEXT NOT NULL,
   existed INTEGER NOT NULL, content BLOB, created INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS file_snapshots_chat ON file_snapshots(chat_id, turn);
+CREATE TABLE IF NOT EXISTS ctx_records (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL,
+  message_id INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS ctx_records_chat ON ctx_records(chat_id, id);
 `
 
 // Open opens (and migrates) the database in dir.
@@ -140,6 +143,16 @@ func (s *Store) migrate() error {
 	if _, err := s.addColumn("providers", "pricing_url", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
+	for _, c := range [][3]string{
+		{"chats", "ctx", "TEXT NOT NULL DEFAULT ''"},
+		{"chats", "keynotes", "TEXT NOT NULL DEFAULT ''"},
+		{"memories", "source", "TEXT NOT NULL DEFAULT ''"},
+		{"memories", "status", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		if _, err := s.addColumn(c[0], c[1], c[2]); err != nil {
+			return err
+		}
+	}
 	if _, err := s.addColumn("chats", "tokens_out", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
@@ -200,6 +213,29 @@ type Settings struct {
 	Browser            BrowserPrefs     `json:"browser"`            // which browser the agent drives, PC Chrome rules
 	Pricing            map[string]Price `json:"pricing"`
 	UsdTomanRate       float64          `json:"usd_toman_rate"` // manual USD→Toman rate for the model table (0 = automatic)
+	Context            ContextPrefs     `json:"context"`        // defaults for what is sent to the model (Settings > Context)
+	HideMsgCost        bool             `json:"hide_msg_cost"`  // hide the tokens/cost line under each reply
+	MemoryModel        ModelRef         `json:"memory_model"`   // model that reviews chats for memories (zero = the chat's model)
+	TraceMaxKB         int              `json:"trace_max_kb"`   // Behind the scenes: largest record kept whole, in KB (0 = no limit, keep everything in full)
+}
+
+// ContextPrefs says what goes into each model request. Empty fields inherit:
+// a chat's prefs fall back to Settings.Context, which falls back to the
+// built-in defaults (see agent.EffectivePrefs).
+type ContextPrefs struct {
+	Tools        string   `json:"tools,omitempty"`         // auto (on demand) | all | none | groups
+	ToolGroups   []string `json:"tool_groups,omitempty"`   // with tools=groups
+	StickyTools  string   `json:"sticky_tools,omitempty"`  // on | off: groups loaded on demand stay for the chat
+	Memories     string   `json:"memories,omitempty"`      // off | relevant | all
+	MemoryTopN   int      `json:"memory_top_n,omitempty"`  // with relevant (default 5)
+	History      string   `json:"history,omitempty"`       // lean | full
+	LeanKeep     int      `json:"lean_keep,omitempty"`     // earlier exchanges kept verbatim in lean mode (default 2)
+	Summarize    string   `json:"summarize,omitempty"`     // off | light | medium | aggressive (full mode; "" = Settings > General)
+	Budget       int      `json:"budget,omitempty"`        // max context tokens; 0 = Settings > General
+	CustomInstr  string   `json:"custom_instr,omitempty"`  // on | off
+	ProjectInstr string   `json:"project_instr,omitempty"` // on | off
+	AgentsMD     string   `json:"agents_md,omitempty"`     // on | off
+	Core         string   `json:"core,omitempty"`          // full | compact
 }
 
 // ExitProxy is the "browse through another server" setting. The password is
@@ -683,14 +719,28 @@ type Chat struct {
 	TokensOut         int64   `json:"tokens_out"`
 	Created           int64   `json:"created"`
 	Updated           int64   `json:"updated"`
+	// Ctx is the chat's own context settings plus the tool groups it has
+	// loaded on demand; KeyNotes are the rolling notes of lean mode.
+	Ctx      ChatContext `json:"ctx"`
+	KeyNotes string      `json:"keynotes"`
 }
 
-const chatCols = `id,project_id,title,provider_id,model,state,cost,cost_cap,summary,summarized_upto,last_context_tokens,tokens_in,tokens_out,created,updated`
+// ChatContext is ContextPrefs for one chat plus its on-demand state.
+type ChatContext struct {
+	ContextPrefs
+	Loaded []string `json:"loaded,omitempty"` // tool groups loaded so far (sticky)
+}
+
+const chatCols = `id,project_id,title,provider_id,model,state,cost,cost_cap,summary,summarized_upto,last_context_tokens,tokens_in,tokens_out,created,updated,ctx,keynotes`
 
 func scanChat(sc interface{ Scan(...any) error }) (Chat, error) {
 	var c Chat
+	var ctx string
 	err := sc.Scan(&c.ID, &c.ProjectID, &c.Title, &c.ProviderID, &c.Model, &c.State, &c.Cost, &c.CostCap,
-		&c.Summary, &c.SummarizedUpto, &c.LastContextTokens, &c.TokensIn, &c.TokensOut, &c.Created, &c.Updated)
+		&c.Summary, &c.SummarizedUpto, &c.LastContextTokens, &c.TokensIn, &c.TokensOut, &c.Created, &c.Updated, &ctx, &c.KeyNotes)
+	if ctx != "" {
+		_ = json.Unmarshal([]byte(ctx), &c.Ctx)
+	}
 	return c, err
 }
 
@@ -741,6 +791,22 @@ func (s *Store) UpdateChatMeta(c Chat) error {
 	return err
 }
 
+// SetChatContext saves a chat's context settings (and loaded tool groups).
+func (s *Store) SetChatContext(id int64, c ChatContext) error {
+	b, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`UPDATE chats SET ctx=? WHERE id=?`, string(b), id)
+	return err
+}
+
+// SetChatKeyNotes saves a chat's rolling key notes.
+func (s *Store) SetChatKeyNotes(id int64, notes string) error {
+	_, err := s.db.Exec(`UPDATE chats SET keynotes=? WHERE id=?`, notes, id)
+	return err
+}
+
 // SetChatState sets the run state.
 func (s *Store) SetChatState(id int64, state string) error {
 	_, err := s.db.Exec(`UPDATE chats SET state=?,updated=? WHERE id=?`, state, now(), id)
@@ -767,7 +833,7 @@ func (s *Store) ResetRunningStates() error {
 
 // DeleteChat removes a chat and its messages/traces.
 func (s *Store) DeleteChat(id int64) error {
-	for _, q := range []string{`DELETE FROM messages WHERE chat_id=?`, `DELETE FROM traces WHERE chat_id=?`, `DELETE FROM file_snapshots WHERE chat_id=?`, `DELETE FROM chats WHERE id=?`} {
+	for _, q := range []string{`DELETE FROM messages WHERE chat_id=?`, `DELETE FROM traces WHERE chat_id=?`, `DELETE FROM file_snapshots WHERE chat_id=?`, `DELETE FROM ctx_records WHERE chat_id=?`, `DELETE FROM chats WHERE id=?`} {
 		if _, err := s.db.Exec(q, id); err != nil {
 			return err
 		}
@@ -808,7 +874,12 @@ func (s *Store) AddMessage(m *StoredMessage) error {
 
 // Messages returns messages of a chat with id > after.
 func (s *Store) Messages(chatID, after int64) ([]StoredMessage, error) {
-	rows, err := s.db.Query(`SELECT id,chat_id,data,model,input_tokens,output_tokens,cost,created FROM messages WHERE chat_id=? AND id>? ORDER BY id`, chatID, after)
+	return s.messagesRange(chatID, after, 1<<62)
+}
+
+// messagesRange lists messages with after < id <= upto.
+func (s *Store) messagesRange(chatID, after, upto int64) ([]StoredMessage, error) {
+	rows, err := s.db.Query(`SELECT id,chat_id,data,model,input_tokens,output_tokens,cost,created FROM messages WHERE chat_id=? AND id>? AND id<=? ORDER BY id`, chatID, after, upto)
 	if err != nil {
 		return nil, err
 	}
@@ -839,7 +910,18 @@ type Trace struct {
 	Created int64           `json:"created"`
 }
 
-const maxTraceBytes = 512 << 10
+// traceCapBytes is the largest trace record kept whole (Settings
+// trace_max_kb; 0 or unset = no limit). Larger records are cut and kept as
+// {"truncated_raw": ...}. There is no limit on how many records are kept:
+// a chat's traces are only removed with the chat.
+func (s *Store) traceCapBytes() int {
+	var kb sql.NullInt64
+	_ = s.db.QueryRow(`SELECT json_extract(value,'$.trace_max_kb') FROM settings WHERE key='app'`).Scan(&kb)
+	if !kb.Valid || kb.Int64 <= 0 {
+		return 0
+	}
+	return int(kb.Int64) << 10
+}
 
 // AddTrace records a trace; data is any JSON-marshalable value or raw JSON.
 func (s *Store) AddTrace(chatID int64, kind string, data any) (Trace, error) {
@@ -855,10 +937,11 @@ func (s *Store) AddTrace(chatID int64, kind string, data any) (Trace, error) {
 			return Trace{}, err
 		}
 	}
-	if len(b) > maxTraceBytes || !json.Valid(b) {
+	max := s.traceCapBytes()
+	if (max > 0 && len(b) > max) || !json.Valid(b) {
 		trunc := string(b)
-		if len(trunc) > maxTraceBytes {
-			trunc = trunc[:maxTraceBytes] + "…[truncated]"
+		if max > 0 && len(trunc) > max {
+			trunc = trunc[:max] + "…[truncated]"
 		}
 		b, _ = json.Marshal(map[string]string{"truncated_raw": trunc})
 	}
@@ -871,14 +954,9 @@ func (s *Store) AddTrace(chatID int64, kind string, data any) (Trace, error) {
 	return t, nil
 }
 
-// Traces lists traces for chat ids with id > after (limit rows).
-func (s *Store) Traces(chatIDs []int64, after int64, limit int) ([]Trace, error) {
-	out := []Trace{}
-	if len(chatIDs) == 0 {
-		return out, nil
-	}
-	q := `SELECT id,chat_id,kind,data,created FROM traces WHERE id>? AND chat_id IN (`
-	args := []any{after}
+func inIDs(chatIDs []int64) (string, []any) {
+	q := "("
+	args := make([]any, 0, len(chatIDs))
 	for i, id := range chatIDs {
 		if i > 0 {
 			q += ","
@@ -886,13 +964,12 @@ func (s *Store) Traces(chatIDs []int64, after int64, limit int) ([]Trace, error)
 		q += "?"
 		args = append(args, id)
 	}
-	q += `) ORDER BY id LIMIT ?`
-	args = append(args, limit)
-	rows, err := s.db.Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
+	return q + ")", args
+}
+
+func scanTraces(rows *sql.Rows) ([]Trace, error) {
 	defer rows.Close()
+	out := []Trace{}
 	for rows.Next() {
 		var t Trace
 		var d string
@@ -903,6 +980,161 @@ func (s *Store) Traces(chatIDs []int64, after int64, limit int) ([]Trace, error)
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// Traces lists traces for chat ids with id > after (limit rows).
+func (s *Store) Traces(chatIDs []int64, after int64, limit int) ([]Trace, error) {
+	if len(chatIDs) == 0 {
+		return []Trace{}, nil
+	}
+	in, args := inIDs(chatIDs)
+	rows, err := s.db.Query(`SELECT id,chat_id,kind,data,created FROM traces WHERE id>? AND chat_id IN `+in+` ORDER BY id LIMIT ?`,
+		append(append([]any{after}, args...), limit)...)
+	if err != nil {
+		return nil, err
+	}
+	return scanTraces(rows)
+}
+
+// TracePage is one fixed page of a chat's (or project's) traces, oldest
+// first: page 1 holds the first Size records. Records are only appended, so
+// a page keeps its contents as the chat grows.
+type TracePage struct {
+	Items []Trace `json:"items"`
+	Page  int     `json:"page"`  // 1-based
+	Pages int     `json:"pages"` // at least 1
+	Size  int     `json:"size"`
+	Total int     `json:"total"`
+	Focus int64   `json:"focus_id,omitempty"` // with TracePageAt: the record asked for
+	Last  int64   `json:"last_id"`            // newest record of all pages (live updates skip ids up to it)
+}
+
+func pagesOf(total, size int) int {
+	if total <= 0 {
+		return 1
+	}
+	return (total + size - 1) / size
+}
+
+// TracePageN returns page n (1-based; n <= 0 or past the end = the last page).
+func (s *Store) TracePageN(chatIDs []int64, n, size int) (TracePage, error) {
+	if size <= 0 {
+		size = 50
+	}
+	var total int
+	var last int64
+	if len(chatIDs) > 0 {
+		in, args := inIDs(chatIDs)
+		if err := s.db.QueryRow(`SELECT COUNT(*), COALESCE(MAX(id),0) FROM traces WHERE chat_id IN `+in, args...).Scan(&total, &last); err != nil {
+			return TracePage{}, err
+		}
+	}
+	p := TracePage{Items: []Trace{}, Size: size, Total: total, Pages: pagesOf(total, size), Last: last}
+	if n <= 0 || n > p.Pages {
+		n = p.Pages
+	}
+	p.Page = n
+	if total == 0 {
+		return p, nil
+	}
+	in, args := inIDs(chatIDs)
+	rows, err := s.db.Query(`SELECT id,chat_id,kind,data,created FROM traces WHERE chat_id IN `+in+` ORDER BY id LIMIT ? OFFSET ?`,
+		append(args, size, (n-1)*size)...)
+	if err != nil {
+		return p, err
+	}
+	p.Items, err = scanTraces(rows)
+	return p, err
+}
+
+// TracePageAt returns the page holding the first trace with id >= fromID
+// (the last page when there is none) and names that trace in Focus.
+func (s *Store) TracePageAt(chatIDs []int64, fromID int64, size int) (TracePage, error) {
+	if size <= 0 {
+		size = 50
+	}
+	if len(chatIDs) == 0 {
+		return s.TracePageN(chatIDs, 0, size)
+	}
+	in, args := inIDs(chatIDs)
+	var id sql.NullInt64
+	if err := s.db.QueryRow(`SELECT MIN(id) FROM traces WHERE id>=? AND chat_id IN `+in, append([]any{fromID}, args...)...).Scan(&id); err != nil {
+		return TracePage{}, err
+	}
+	if !id.Valid {
+		return s.TracePageN(chatIDs, 0, size)
+	}
+	var rank int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM traces WHERE id<? AND chat_id IN `+in, append([]any{id.Int64}, args...)...).Scan(&rank); err != nil {
+		return TracePage{}, err
+	}
+	p, err := s.TracePageN(chatIDs, rank/size+1, size)
+	p.Focus = id.Int64
+	return p, err
+}
+
+// FirstTraceOfTurn returns the id of the first trace recorded for the turn
+// that produced message msgID: the first trace of the chat created at or
+// after the user message that started the turn (0 = none).
+func (s *Store) FirstTraceOfTurn(chatID, msgID int64) (int64, error) {
+	var start sql.NullInt64
+	if err := s.db.QueryRow(`SELECT MAX(created) FROM messages WHERE chat_id=? AND role='user' AND id<=?`, chatID, msgID).Scan(&start); err != nil {
+		return 0, err
+	}
+	var id sql.NullInt64
+	err := s.db.QueryRow(`SELECT MIN(id) FROM traces WHERE chat_id=? AND created>=?`, chatID, start.Int64).Scan(&id)
+	return id.Int64, err
+}
+
+// MessagePage is a window of a chat's messages for lazy loading: page n of
+// fixed pages of Size messages (page 1 = oldest). Items may start a few
+// messages before the page so a page never begins with tool results whose
+// call is on the page before; the client skips ids it already shows.
+type MessagePage struct {
+	Items []StoredMessage `json:"items"`
+	Page  int             `json:"page"`
+	Pages int             `json:"pages"`
+	Size  int             `json:"size"`
+	Total int             `json:"total"`
+}
+
+// MessagePageN returns page n (n <= 0 or past the end = the last page).
+func (s *Store) MessagePageN(chatID int64, n, size int) (MessagePage, error) {
+	if size <= 0 {
+		size = 60
+	}
+	var total int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE chat_id=?`, chatID).Scan(&total); err != nil {
+		return MessagePage{}, err
+	}
+	p := MessagePage{Items: []StoredMessage{}, Size: size, Total: total, Pages: pagesOf(total, size)}
+	if n <= 0 || n > p.Pages {
+		n = p.Pages
+	}
+	p.Page = n
+	if total == 0 {
+		return p, nil
+	}
+	// first id of the page, then back up over tool results to their call
+	var first int64
+	if err := s.db.QueryRow(`SELECT id FROM messages WHERE chat_id=? ORDER BY id LIMIT 1 OFFSET ?`, chatID, (n-1)*size).Scan(&first); err != nil {
+		return p, err
+	}
+	var start sql.NullInt64
+	if err := s.db.QueryRow(`SELECT MAX(id) FROM messages WHERE chat_id=? AND id<=? AND role<>'tool'`, chatID, first).Scan(&start); err != nil {
+		return p, err
+	}
+	from := first
+	if start.Valid {
+		from = start.Int64
+	}
+	var last int64
+	err := s.db.QueryRow(`SELECT id FROM messages WHERE chat_id=? ORDER BY id LIMIT 1 OFFSET ?`, chatID, min(n*size, total)-1).Scan(&last)
+	if err != nil {
+		return p, err
+	}
+	p.Items, err = s.messagesRange(chatID, from-1, last)
+	return p, err
 }
 
 // ---------- sessions ----------
@@ -974,14 +1206,16 @@ func (s *Store) SetKV(key, value string) error {
 type Memory struct {
 	ID      int64  `json:"id"`
 	Text    string `json:"text"`
-	ChatID  int64  `json:"chat_id"`
+	ChatID  int64  `json:"chat_id"`          // chat it came from (0 = added by hand)
+	Source  string `json:"source,omitempty"` // the user's words it was taken from
+	Status  string `json:"status,omitempty"` // "" active | "pending" (waits for approval)
 	Created int64  `json:"created"`
 	Updated int64  `json:"updated"`
 }
 
 // ListMemories returns all memories, oldest first.
 func (s *Store) ListMemories() ([]Memory, error) {
-	rows, err := s.db.Query(`SELECT id,text,chat_id,created,updated FROM memories ORDER BY id`)
+	rows, err := s.db.Query(`SELECT id,text,chat_id,source,status,created,updated FROM memories ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -989,7 +1223,7 @@ func (s *Store) ListMemories() ([]Memory, error) {
 	out := []Memory{}
 	for rows.Next() {
 		var m Memory
-		if err := rows.Scan(&m.ID, &m.Text, &m.ChatID, &m.Created, &m.Updated); err != nil {
+		if err := rows.Scan(&m.ID, &m.Text, &m.ChatID, &m.Source, &m.Status, &m.Created, &m.Updated); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -1001,7 +1235,7 @@ func (s *Store) ListMemories() ([]Memory, error) {
 func (s *Store) SaveMemory(m *Memory) error {
 	t := now()
 	if m.ID == 0 {
-		r, err := s.db.Exec(`INSERT INTO memories(text,chat_id,created,updated) VALUES(?,?,?,?)`, m.Text, m.ChatID, t, t)
+		r, err := s.db.Exec(`INSERT INTO memories(text,chat_id,source,status,created,updated) VALUES(?,?,?,?,?,?)`, m.Text, m.ChatID, m.Source, m.Status, t, t)
 		if err != nil {
 			return err
 		}
@@ -1017,6 +1251,18 @@ func (s *Store) SaveMemory(m *Memory) error {
 		return ErrNotFound
 	}
 	m.Updated = t
+	return nil
+}
+
+// ApproveMemory turns a pending memory into an active one.
+func (s *Store) ApproveMemory(id int64) error {
+	r, err := s.db.Exec(`UPDATE memories SET status='',updated=? WHERE id=?`, now(), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := r.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
 	return nil
 }
 

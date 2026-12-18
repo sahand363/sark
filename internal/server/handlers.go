@@ -71,6 +71,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		httpError(w, 400, "invalid summarize level")
 		return
 	}
+	if in.TraceMaxKB < 0 {
+		in.TraceMaxKB = 0
+	}
 	if in.AgentStyle != "autonomous" {
 		in.AgentStyle = "ask"
 	}
@@ -107,6 +110,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.UsdTomanRate < 0 {
 		in.UsdTomanRate = 0
+	}
+	in.Context = cleanPrefs(in.Context)
+	switch in.MemoryAuto {
+	case "off", "ask", "auto":
+	default:
+		in.MemoryAuto = ""
 	}
 	// the exit proxy has its own endpoint; never let a stale copy overwrite it
 	if cur, err := s.st.GetSettings(); err == nil {
@@ -897,10 +906,24 @@ func (s *Server) getChat(w http.ResponseWriter, r *http.Request) {
 		notFoundOr500(w, err)
 		return
 	}
-	msgs, err := s.st.Messages(c.ID, 0)
-	if err != nil {
-		httpError(w, 500, err.Error())
-		return
+	// ?page_size=N: only the last page of messages, with paging info; the
+	// client loads older pages from /api/chats/{id}/messages as it scrolls up.
+	var msgs []store.StoredMessage
+	var page *store.MessagePage
+	if ps, _ := strconv.Atoi(r.URL.Query().Get("page_size")); ps > 0 {
+		p, err := s.st.MessagePageN(c.ID, 0, clampPage(ps))
+		if err != nil {
+			httpError(w, 500, err.Error())
+			return
+		}
+		msgs, page = p.Items, &p
+		p.Items = nil
+	} else {
+		var err error
+		if msgs, err = s.st.Messages(c.ID, 0); err != nil {
+			httpError(w, 500, err.Error())
+			return
+		}
 	}
 	run := s.ag.Get(c.ID)
 	set, _ := s.st.GetSettings()
@@ -912,8 +935,41 @@ func (s *Server) getChat(w http.ResponseWriter, r *http.Request) {
 	if prov, err := s.st.GetProvider(pid); err == nil && c.Model != "" {
 		_, _, priced = s.ag.PriceFor(r.Context(), prov, set.Pricing, c.Model)
 	}
-	writeJSON(w, map[string]any{"chat": c, "messages": msgs, "running": run != nil && !run.Finished(), "priced": priced,
-		"plan": s.ag.Plan(c.ID), "undo_turns": s.ag.UndoTurns(c.ID)})
+	out := map[string]any{"chat": c, "messages": msgs, "running": run != nil && !run.Finished(), "priced": priced,
+		"plan": s.ag.Plan(c.ID), "undo_turns": s.ag.UndoTurns(c.ID)}
+	if page != nil {
+		out["msg_page"] = page
+	}
+	writeJSON(w, out)
+}
+
+func clampPage(n int) int {
+	switch {
+	case n <= 0:
+		return 50
+	case n > 500:
+		return 500
+	}
+	return n
+}
+
+// chatMessages: GET /api/chats/{id}/messages?page=N&size=M — one fixed page
+// of a chat's messages (page 1 = oldest; no page = the last one).
+func (s *Server) chatMessages(w http.ResponseWriter, r *http.Request) {
+	c, err := s.st.GetChat(pathID(r))
+	if err != nil {
+		notFoundOr500(w, err)
+		return
+	}
+	q := r.URL.Query()
+	n, _ := strconv.Atoi(q.Get("page"))
+	size, _ := strconv.Atoi(q.Get("size"))
+	p, err := s.st.MessagePageN(c.ID, n, clampPage(size))
+	if err != nil {
+		httpError(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, p)
 }
 
 func (s *Server) updateChat(w http.ResponseWriter, r *http.Request) {
@@ -1159,9 +1215,15 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// traces serves Behind the scenes.
+//
+//	?after=ID            records after ID (up to 500), oldest first — the old live form
+//	?page=N&size=M       fixed page N of M records (page 1 = oldest; page=0 or
+//	                     past the end = the last page) with total and pages
+//	?msg_id=ID&size=M    the page where the turn that produced message ID starts
+//	                     (chat_id only), with focus_id naming its first record
 func (s *Server) traces(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	after, _ := strconv.ParseInt(q.Get("after"), 10, 64)
 	var ids []int64
 	if v := q.Get("chat_id"); v != "" {
 		id, _ := strconv.ParseInt(v, 10, 64)
@@ -1175,6 +1237,32 @@ func (s *Server) traces(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if q.Has("page") || q.Has("msg_id") {
+		size, _ := strconv.Atoi(q.Get("size"))
+		size = clampPage(size)
+		var p store.TracePage
+		var err error
+		if mid, _ := strconv.ParseInt(q.Get("msg_id"), 10, 64); mid > 0 && len(ids) == 1 {
+			var first int64
+			if first, err = s.st.FirstTraceOfTurn(ids[0], mid); err == nil {
+				if first > 0 {
+					p, err = s.st.TracePageAt(ids, first, size)
+				} else {
+					p, err = s.st.TracePageN(ids, 0, size)
+				}
+			}
+		} else {
+			n, _ := strconv.Atoi(q.Get("page"))
+			p, err = s.st.TracePageN(ids, n, size)
+		}
+		if err != nil {
+			httpError(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, p)
+		return
+	}
+	after, _ := strconv.ParseInt(q.Get("after"), 10, 64)
 	t, err := s.st.Traces(ids, after, 500)
 	if err != nil {
 		httpError(w, 500, err.Error())
