@@ -30,6 +30,7 @@ type local struct {
 	mu       sync.Mutex
 	sessions map[string]string // targetId -> sessionId
 	active   string
+	exited   chan struct{} // closed when Chromium has exited
 }
 
 func (l *local) Label() string { return "the server's headless Chromium" }
@@ -62,6 +63,8 @@ func launchLocal(ctx context.Context) (*local, error) {
 	if v := os.Getenv("LD_LIBRARY_PATH"); v != "" {
 		cmd.Env = append(cmd.Env, "LD_LIBRARY_PATH="+v)
 	}
+	errBuf := &tailBuf{max: 4096}
+	cmd.Stderr = errBuf
 	procx.Group(cmd)
 	if err := cmd.Start(); err != nil {
 		pclean()
@@ -70,8 +73,17 @@ func launchLocal(ctx context.Context) (*local, error) {
 	}
 	l := &local{cmd: cmd, prof: prof, cleanup: pclean, Mode: mode, sessions: map[string]string{}}
 	fail := func(err error) (*local, error) { l.Close(); return nil, err }
+	exited := make(chan struct{})
+	l.exited = exited
+	go func() { _ = cmd.Wait(); close(exited) }()
 	var port, path string
-	for i := 0; i < 150 && path == ""; i++ {
+	deadline := time.Now().Add(startWait)
+	for path == "" && time.Now().Before(deadline) {
+		select {
+		case <-exited:
+			return fail(fmt.Errorf("%w: chromium exited at start: %s", ErrChromiumStart, errBuf.String()))
+		default:
+		}
 		if f, err := os.Open(filepath.Join(prof, "DevToolsActivePort")); err == nil {
 			sc := bufio.NewScanner(f)
 			if sc.Scan() {
@@ -87,7 +99,7 @@ func launchLocal(ctx context.Context) (*local, error) {
 		}
 	}
 	if path == "" {
-		return fail(errors.New("chromium did not start (no DevTools port)"))
+		return fail(fmt.Errorf("%w (no DevTools port after %s): %s", ErrChromiumStart, startWait, errBuf.String()))
 	}
 	cfg, err := websocket.NewConfig("ws://127.0.0.1:"+port+path, "http://127.0.0.1/")
 	if err != nil {
@@ -137,7 +149,11 @@ func (l *local) Close() {
 	}
 	if l.cmd != nil && l.cmd.Process != nil {
 		_ = procx.Kill(l.cmd.Process.Pid)
-		_ = l.cmd.Wait()
+		if l.exited != nil {
+			<-l.exited
+		} else {
+			_ = l.cmd.Wait()
+		}
 	}
 	if l.cleanup != nil {
 		l.cleanup()
@@ -424,4 +440,34 @@ func (c *cdpConn) call(ctx context.Context, session, method string, params, out 
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// ErrChromiumStart means the server's Chromium could not be started.
+var ErrChromiumStart = errors.New("chromium did not start")
+
+// startWait is how long to wait for Chromium to open its DevTools port
+// (slow CI runners and first starts can take well over 15 s).
+var startWait = 45 * time.Second
+
+// tailBuf keeps the last max bytes written to it (Chromium's stderr).
+type tailBuf struct {
+	mu  sync.Mutex
+	max int
+	b   []byte
+}
+
+func (t *tailBuf) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.b = append(t.b, p...)
+	if len(t.b) > t.max {
+		t.b = t.b[len(t.b)-t.max:]
+	}
+	return len(p), nil
+}
+
+func (t *tailBuf) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return strings.TrimSpace(string(t.b))
 }

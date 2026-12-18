@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.4.2 — 2026-12-18
+
+### Fixed
+- Release CI: `TestLocalSession` failed when the runner's Chromium did not open its DevTools port within 15 s. Sark now waits up to 45 s, notices at once if Chromium exits, and includes Chromium's own error output in the message. The test skips (with that output) instead of failing when the machine's Chromium cannot start.
+
 ## v0.4.1 — 2026-12-18
 
 See and control what is sent to the model in every message, and page through the whole behind-the-scenes log.
